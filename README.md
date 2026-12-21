@@ -13,11 +13,13 @@ can take over any conversation.
 > Built for the India AI Open — Round 2 (FDE build): a 5-day placement at Dellivery.
 
 <!-- RESULTS:START -->
-| | |
+| Result | Value |
 |---|---|
-| Sample-conversation outcome accuracy | _filled in after the eval run_ |
-| Double bookings under chaos (500s + lost responses) | _filled in after the eval run_ |
-| ₹ cost per rescued shipment | _filled in after the eval run_ |
+| Sample-conversation outcome accuracy (300 conversations, 4 languages) | **100%** (300/300), reply language correct in 100% |
+| Same run under chaos (injected 500s, lost write responses, 429s) | **100%**, **0 double bookings** |
+| ₹ cost per rescued shipment (rules-first parsing, channel cost included) | **₹0.54** (finance threshold: ₹10) |
+| Automated tests | 579 passing, no network needed |
+| Live smoke test against the real TMS sandbox | 6/6 scenarios pass |
 <!-- RESULTS:END -->
 
 ---

@@ -124,7 +124,7 @@ are classified by the dominant non-Latin script.
 ### 4.4 Safety rules (enforced in code, not by prompting)
 
 1. **No promises.** Templates contain no refund, discount, cashback or free-delivery language. `engine.guard_outbound()` blocks any outbound bot text matching the promise lexicon, so a bad template edit is caught.
-2. **STOP.** A message that is only `STOP` / `stop` / `unsubscribe` / `opt out` / `बंद करो` / `நிறுத்து` (with optional punctuation) triggers `POST /opt-out`. The phone hash goes on the local suppression list, and exactly one confirmation is sent. After that, `handle_customer_message` returns `[]` and the scheduler skips the conversation. "stop wasting my time" is *abuse*, not opt-out.
+2. **STOP.** A message that is only `STOP` / `stop` / `unsubscribe` / `opt out` / `बंद करो` / `நிறுத்து` (with optional punctuation) triggers `POST /opt-out`. The phone hash goes on the local suppression list, and exactly one confirmation is sent. The list is kept per tenant (per TMS API key), because the sandbox gives every key its own copy of the same customers. After that, `handle_customer_message` returns `[]` and the scheduler skips the conversation. "stop wasting my time" is *abuse*, not opt-out.
 3. **PII.** `pii.mask()` runs before every LLM call. `pii.PIIRedactingFilter` is installed on the root logger, so phones, pincodes and digit runs in log records are redacted. API keys are never logged; tenants are identified by `sha256(key)[:12]`.
 4. **Abuse.** End politely, give the ops contact number, write nothing to the TMS, and stop replying unless the customer later sends something actionable.
 
@@ -192,7 +192,7 @@ async def perform(*, conversation_id: str | None, awb: str, api_key: str, action
 
 The algorithm for `perform`:
 
-1. Compute the key. If the ledger row is `succeeded`, return it with `replayed=True` and make no TMS call.
+1. Compute the key. If the latest `succeeded` ledger row for this tenant, AWB and action carries the same change, return it with `replayed=True` and make no TMS call. If the key itself succeeded earlier but was superseded (slot A, then B, then A again), the write is a new change and uses `{key}:r{n}`, where n is the number of changes of that kind written so far. Otherwise the TMS would replay the stale first write.
 2. Upsert the ledger row as `pending` and add timeline event `WRITEBACK_REQUESTED`.
 3. Call the TMS method with the key. On success, mark the row `succeeded` and add `WRITEBACK_SUCCEEDED` plus a business event (`REATTEMPT_SCHEDULED`, `ADDRESS_UPDATED`, `PAYMENT_MODE_CHANGED`, `RTO_CONFIRMED` or `OPTED_OUT`).
 4. On `TMSValidationError`, mark the row `rejected` with the error code, add `WRITEBACK_REJECTED`, and return `ok=False`. The engine re-asks the customer.
@@ -293,7 +293,7 @@ def render(key: str, lang: str, **kw) -> str
 
 Every key exists for `en`, `hi` (Devanagari), `hinglish` (Roman) and `ta`
 (Tamil script). `kw` may include `name`, `brand`, `awb`, `date`, `slot`, `line1`,
-`landmark`, `pincode`, `link`, `ops_contact`, `options`.
+`landmark`, `pincode`, `link`, `ops_contact`, `options`, `proposal` (the bookable day offered instead of a Sunday).
 
 `render` also takes `tone="friendly"|"formal"` (from brand config). The key
 catalogue is in `templates.KEYS`.

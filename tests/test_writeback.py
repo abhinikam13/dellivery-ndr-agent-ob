@@ -213,6 +213,19 @@ async def test_new_slot_is_a_new_write(fake):
     assert len({p.headers["idempotency-key"] for p in fake.posts}) == 2
 
 
+async def test_going_back_to_an_earlier_slot_is_written_with_a_fresh_key(fake):
+    await reattempt(slot="evening")
+    await reattempt(slot="morning")
+    result = await reattempt(slot="evening")  # the customer changed their mind back
+    assert result.ok and not result.replayed
+    assert fake.shipments[AWB]["next_attempt"] == {"date": "2026-12-23", "slot": "evening"}
+    keys = [p.headers["idempotency-key"] for p in fake.posts]
+    assert len(set(keys)) == 3 and keys[2] == f"{keys[0]}:r2"
+
+    again = await reattempt(slot="evening")  # a duplicate "yes" is now a ledger replay
+    assert again.ok and again.replayed and len(fake.posts) == 3
+
+
 async def test_validation_error_is_rejected_with_code(fake):
     result = await reattempt(date="2026-12-27")
     assert not result.ok and result.status == "rejected" and result.error_code == "BAD_DATE"

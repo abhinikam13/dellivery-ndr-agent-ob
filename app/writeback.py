@@ -6,8 +6,11 @@ confirmed outcome is written at most once, even when the TMS loses responses:
 1. A deterministic Idempotency-Key is derived from what the write *means*
    (tenant, AWB, action, and the fields that identify the change), so every
    retry, re-run or duplicate call reuses the same key and the TMS dedupes it.
-2. A local ledger (`writebacks` table) short-circuits writes that already
-   succeeded, without a TMS call.
+2. A local ledger (`writebacks` table) short-circuits a write whose change is
+   already the shipment's latest one, without a TMS call. Going back to an
+   earlier value (slot A, then B, then A again) is a new change: it gets a
+   derived key (``{key}:r{n}``, n = changes of that kind written so far), so the
+   TMS does not replay the stale first write.
 3. A re-attempt is pre-checked against the live shipment: it is never booked
    after RTO, and is not re-sent if the shipment already has that slot.
 4. When the outcome of a write is unknown (`TMSUnavailable`), the shipment is
@@ -240,6 +243,15 @@ async def _payment_response(client: TMSClient, rec: _Recorder, shipment: dict) -
     return response
 
 
+def _succeeded_writes(tenant: str, awb: str, action: str) -> list[dict]:
+    """Ledger rows of this kind of change that landed on the shipment, latest first."""
+    rows = db.query("SELECT idempotency_key, payload_json, response_json FROM writebacks "
+                    "WHERE tenant=? AND awb=? AND action=? AND status='succeeded' "
+                    "ORDER BY updated_at DESC, rowid DESC", (tenant, awb, action))
+    return [{"idempotency_key": r["idempotency_key"], "payload": db.loads(r["payload_json"], {}),
+             "response": db.loads(r["response_json"], None)} for r in rows]
+
+
 async def perform(*, conversation_id: str | None, awb: str, api_key: str, action: str,
                   payload: dict, actor: str = "bot") -> WritebackResult:
     """Write one confirmed outcome to the TMS, at most once. See the module docstring.
@@ -255,10 +267,12 @@ async def perform(*, conversation_id: str | None, awb: str, api_key: str, action
     body = _build_body(action, awb, tenant, payload)
     key = idempotency_key(tenant, awb, action, body)
 
-    ledger = db.get_writeback(key)
-    if ledger and ledger["status"] == "succeeded":
+    written = _succeeded_writes(tenant, awb, action)
+    if written and _identity(action, written[0]["payload"]) == _identity(action, body):
         log.info("writeback ledger replay tenant=%s awb=%s action=%s", tenant, awb, action)
-        return WritebackResult(True, "succeeded", None, None, ledger.get("response"), replayed=True)
+        return WritebackResult(True, "succeeded", None, None, written[0]["response"], replayed=True)
+    if any(row["idempotency_key"] == key for row in written):
+        key = f"{key}:r{len(written)}"  # back to an earlier value: a new change, not a replay
 
     rec = _Recorder(key=key, awb=awb, tenant=tenant, conversation_id=conversation_id, action=action,
                     body=body, actor=actor)
