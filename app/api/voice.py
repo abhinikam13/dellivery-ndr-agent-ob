@@ -1,0 +1,156 @@
+"""Twilio callback for the outbound voice menu (bonus).
+
+`POST /api/voice/gather/{conversation_id}` receives the caller's key press
+(`Digits`) or spoken answer (`SpeechResult`) as a form post and acts on it:
+
+    1 -> re-attempt on the menu day, morning      (write-back, then resolved)
+    2 -> re-attempt on the menu day, evening      (write-back, then resolved)
+    9 -> return to seller                         (write-back, then resolved)
+    3 -> hand the conversation to ops
+
+Anything else re-plays the menu once, then hands to ops. Writes go through
+`app.writeback.perform`, the same idempotent path the chat engine uses, so a
+retried callback can never double-book. Requests must carry a valid
+`X-Twilio-Signature`.
+"""
+from __future__ import annotations
+
+import base64
+import hashlib
+import hmac
+import re
+from datetime import date
+from urllib.parse import parse_qsl
+
+from fastapi import APIRouter, HTTPException, Request, Response
+
+from app import db, writeback
+from app.agent import dates
+from app.agent.templates import render
+from app.config import settings
+from app.voice import MAX_MENU_ATTEMPTS, hangup_twiml, menu_day, menu_twiml, voice_language
+
+router = APIRouter(tags=["voice"])
+
+_CHOICES = ("1", "2", "3", "9")
+_CHOICE_WORDS: dict[str, str] = {
+    **dict.fromkeys(("one", "ek", "एक", "ஒன்று", "ஒன்னு"), "1"),
+    **dict.fromkeys(("two", "do", "दो", "இரண்டு", "ரெண்டு"), "2"),
+    **dict.fromkeys(("three", "teen", "तीन", "மூன்று"), "3"),
+    **dict.fromkeys(("nine", "nau", "नौ", "ஒன்பது"), "9"),
+}
+_SLOT_FOR_CHOICE = {"1": "morning", "2": "evening"}
+_TOKEN_SPLIT = re.compile(r"[\s,.!?।]+")
+_RTO_REASON = "Customer asked to return the parcel on the voice call"
+
+
+def parse_choice(digits: str | None, speech: str | None) -> str | None:
+    """The menu option the caller picked ("1", "2", "3", "9"), or None if unclear."""
+    if digits:
+        return digits[0] if digits[0] in _CHOICES else None
+    if not speech:
+        return None
+    picked = set()
+    for token in _TOKEN_SPLIT.split(speech.strip().lower()):
+        if token in _CHOICES:
+            picked.add(token)
+        elif token in _CHOICE_WORDS:
+            picked.add(_CHOICE_WORDS[token])
+    return picked.pop() if len(picked) == 1 else None
+
+
+def twilio_signature(url: str, params: list[tuple[str, str]], auth_token: str) -> str:
+    """Twilio's request signature: base64(HMAC-SHA1(url + sorted key/value pairs))."""
+    payload = url + "".join(k + v for k, v in sorted(params, key=lambda kv: kv[0]))
+    digest = hmac.new(auth_token.encode(), payload.encode(), hashlib.sha1).digest()
+    return base64.b64encode(digest).decode()
+
+
+def _xml(twiml: str) -> Response:
+    return Response(content=twiml, media_type="application/xml")
+
+
+def _menu_day_for(conv: dict) -> date | None:
+    """The day announced on this conversation's call, if still bookable; else the next valid day."""
+    placed = [e for e in db.list_timeline(conversation_id=conv["id"]) if e["type"] == "VOICE_CALL_PLACED"]
+    if placed and placed[-1]["detail"].get("menu_date"):
+        announced = date.fromisoformat(placed[-1]["detail"]["menu_date"])
+        if dates.check(announced) is None:
+            return announced
+    return menu_day()
+
+
+def _hand_to_ops(conv: dict, lang: str, reason: str, key: str = "human_handoff", **detail: object) -> Response:
+    db.update_conversation(conv["id"], status="needs_ops")
+    db.add_timeline(conv["awb"], "HANDED_TO_OPS", {"channel": "voice", "reason": reason, **detail},
+                    conversation_id=conv["id"], actor="bot")
+    return _xml(hangup_twiml(render(key, lang, tone="formal", ops_contact=settings.ops_contact), lang))
+
+
+async def _write(conv: dict, lang: str, action: str, payload: dict, outcome: str,
+                 confirmation: str, summary: str) -> Response:
+    api_key = db.api_key_for_tenant(conv["tenant"])
+    if not api_key:
+        return _hand_to_ops(conv, lang, "no_tenant_key", key="writeback_failed")
+    result = await writeback.perform(conversation_id=conv["id"], awb=conv["awb"], api_key=api_key,
+                                     action=action, payload=payload, actor="voice")
+    if not result.ok:
+        return _hand_to_ops(conv, lang, f"writeback_{result.status}", key="writeback_failed",
+                            error_code=result.error_code)
+    db.update_conversation(conv["id"], state="DONE", status="resolved", outcome=outcome,
+                           outcome_detail=payload, resolved_at=db.now_iso())
+    db.add_message(conv["id"], "system", summary, {"channel": "voice"})
+    return _xml(hangup_twiml(confirmation, lang))
+
+
+@router.post("/api/voice/gather/{conversation_id}")
+async def gather(conversation_id: str, request: Request, attempt: int = 1) -> Response:
+    """Act on the caller's menu choice and answer with TwiML."""
+    if not settings.voice_enabled:
+        raise HTTPException(status_code=404, detail="voice is disabled")
+    params = parse_qsl((await request.body()).decode(), keep_blank_values=True)
+    url = f"{settings.public_base_url}{request.url.path}" + (f"?{request.url.query}" if request.url.query else "")
+    supplied = request.headers.get("X-Twilio-Signature", "")
+    token = settings.twilio_auth_token
+    if not token or not hmac.compare_digest(twilio_signature(url, params, token), supplied):
+        raise HTTPException(status_code=403, detail="invalid Twilio signature")
+
+    conv = db.get_conversation(conversation_id)
+    if conv is None:
+        raise HTTPException(status_code=404, detail="conversation not found")
+    lang = voice_language(conv.get("language"))
+    if conv["status"] == "opted_out":
+        return _xml(hangup_twiml(None, lang))
+    if conv["status"] == "resolved":
+        return _xml(hangup_twiml(render("already_done", lang, tone="formal"), lang))
+
+    form = dict(params)
+    choice = parse_choice(form.get("Digits"), form.get("SpeechResult"))
+    db.add_timeline(conv["awb"], "INTENT_DETECTED",
+                    {"channel": "voice", "choice": choice, "attempt": attempt},
+                    conversation_id=conv["id"], actor="customer")
+
+    if choice is None:
+        if attempt < MAX_MENU_ATTEMPTS:
+            day = _menu_day_for(conv)
+            if day is not None:
+                return _xml(menu_twiml(conv["id"], lang, conv.get("brand"), day, attempt=attempt + 1,
+                                       preface=render("voice_reprompt", lang, tone="formal")))
+        return _hand_to_ops(conv, lang, "no_valid_choice")
+    if choice == "3" or conv.get("mode") == "human":
+        # A human already owns the conversation: record the choice and let them act on it.
+        return _hand_to_ops(conv, lang, "customer_request" if choice == "3" else "human_mode", choice=choice)
+    if choice == "9":
+        return await _write(conv, lang, "rto", {"reason": _RTO_REASON}, "rto",
+                            render("done_rto", lang, tone="formal"),
+                            "Voice call: customer chose to return the parcel (9).")
+
+    slot = _SLOT_FOR_CHOICE[choice]
+    day = _menu_day_for(conv)
+    if day is None:
+        return _hand_to_ops(conv, lang, "no_valid_date")
+    payload = {"date": day.isoformat(), "slot": slot}
+    confirmation = render("done_reattempt", lang, tone="formal",
+                          date=dates.format_date(day, lang), slot=dates.slot_label(slot, lang))
+    return await _write(conv, lang, "reattempt", payload, "reattempt", confirmation,
+                        f"Voice call: customer chose re-attempt on {payload['date']}, {slot} ({choice}).")

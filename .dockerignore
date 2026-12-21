@@ -1,0 +1,23 @@
+# Keep the build context small and free of secrets / local state.
+.git
+.gitignore
+.venv
+venv
+**/__pycache__
+**/*.pyc
+.pytest_cache
+.env
+.env.*
+!.env.example
+*.log
+data/*.db
+data/*.db-*
+eval/results
+tests
+docs
+Dockerfile
+.dockerignore
+render.yaml
+Makefile
+*.md
+!data/*.md

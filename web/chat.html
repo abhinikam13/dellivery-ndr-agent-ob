@@ -1,0 +1,39 @@
+<!doctype html>
+<html lang="en">
+<head>
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1, viewport-fit=cover">
+  <meta name="color-scheme" content="light dark">
+  <meta name="theme-color" content="#075e54">
+  <title>Dellivery Assist</title>
+  <link rel="stylesheet" href="/static/chat.css">
+  <script src="/static/chat.js" defer></script>
+</head>
+<body>
+  <div class="app">
+    <header class="head">
+      <div class="avatar" id="brand-avatar" aria-hidden="true">D</div>
+      <div class="head-text">
+        <h1 id="brand-name">Dellivery</h1>
+        <p id="head-status">Dellivery Assist</p>
+      </div>
+    </header>
+
+    <main class="thread" id="thread" aria-label="Conversation">
+      <p class="secure-note">Messages about your delivery. Reply in English, Hindi, Hinglish or Tamil.</p>
+      <ol class="messages" id="messages" role="log" aria-live="polite" aria-relevant="additions"></ol>
+      <div class="typing" id="typing" hidden aria-hidden="true"><span></span><span></span><span></span></div>
+    </main>
+
+    <p class="banner" id="banner" role="alert" hidden></p>
+
+    <form class="composer" id="composer" autocomplete="off">
+      <label class="visually-hidden" for="text">Type a message</label>
+      <textarea id="text" rows="1" maxlength="1000" placeholder="Type a message" enterkeyhint="send"></textarea>
+      <button type="submit" id="send" aria-label="Send" disabled>
+        <svg viewBox="0 0 24 24" width="22" height="22" aria-hidden="true"><path fill="currentColor" d="M2 21l21-9L2 3v7l15 2-15 2z"/></svg>
+      </button>
+    </form>
+  </div>
+</body>
+</html>

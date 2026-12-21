@@ -1,0 +1,67 @@
+# Per-brand conversation policy for the NDR rescue agent (read by app/brands.py).
+#
+# Every brand inherits any field it leaves out from `default`. Edits are picked
+# up without a restart (the file is re-read when its modification time changes).
+#
+#   tone             friendly | formal          (selects the template register)
+#   allowed_actions  subset of reattempt, address_update, prepaid, rto
+#   languages        reply languages, subset of en, hi, hinglish, ta
+#                    (a customer writing in another language is answered in en)
+#   max_reminders    reminders sent after silence before handing to the ops desk
+#   ops_contact      number given to customers on hand-off / abuse close;
+#                    null = the global OPS_CONTACT
+
+default:
+  display_name: Dellivery
+  tone: friendly
+  allowed_actions: [reattempt, address_update, prepaid, rto]
+  languages: [en, hi, hinglish, ta]
+  max_reminders: 1
+  ops_contact: null
+
+brands:
+  The Souled Store:
+    display_name: The Souled Store
+    tone: friendly
+
+  Bombay Shaving Co:
+    display_name: Bombay Shaving Company
+    # Premium grooming brand: their CX guidelines ask for a formal register.
+    tone: formal
+
+  boAt:
+    display_name: boAt
+    tone: friendly
+    ops_contact: "1800-266-0001"
+
+  Lenskart Lite:
+    display_name: Lenskart Lite
+    tone: formal
+
+  Sugar Cosmetics:
+    display_name: SUGAR Cosmetics
+    tone: friendly
+
+  Snitch:
+    display_name: Snitch
+    tone: friendly
+
+  Wakefit:
+    display_name: Wakefit
+    tone: formal
+    ops_contact: "1800-266-0002"
+    # A brand that must not be switched to prepaid would list
+    #   allowed_actions: [reattempt, address_update, rto]
+
+  Bewakoof:
+    display_name: Bewakoof
+    tone: friendly
+
+  Plum:
+    display_name: Plum
+    tone: friendly
+
+  Mamaearth:
+    display_name: Mamaearth
+    tone: friendly
+    ops_contact: "1800-266-0003"

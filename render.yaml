@@ -1,0 +1,49 @@
+# Render Blueprint: one Docker web service with a persistent disk for SQLite.
+# Deploy: Render dashboard -> New -> Blueprint -> this repo. Secrets marked
+# `sync: false` are prompted for on first deploy and never stored in git.
+services:
+  - type: web
+    name: dellivery-ndr-rescue
+    runtime: docker
+    dockerfilePath: ./Dockerfile
+    dockerContext: .
+    plan: starter            # persistent disks need a paid instance
+    region: singapore        # closest Render region to India
+    numInstances: 1          # SQLite + in-process locks: exactly one instance
+    healthCheckPath: /healthz
+    autoDeploy: true
+    disk:
+      name: ndr-data
+      mountPath: /var/data
+      sizeGB: 1
+    envVars:
+      - key: DATABASE_PATH
+        value: /var/data/app.db
+      - key: EVAL_HOOKS_ENABLED
+        value: "true"
+      - key: TMS_BASE_URL
+        value: https://d2fx6o52qv8n2b.cloudfront.net
+      - key: TMS_API_KEY
+        sync: false
+      - key: ANTHROPIC_API_KEY
+        sync: false
+      - key: LLM_MODE
+        value: auto
+      - key: PUBLIC_BASE_URL
+        sync: false          # e.g. https://dellivery-ndr-rescue.onrender.com (webhook registration)
+      - key: OPS_TOKEN
+        generateValue: true  # shared secret for the ops console / ops API
+      - key: POLL_ENABLED
+        value: "true"
+      - key: POLL_INTERVAL_SECONDS
+        value: "120"
+      - key: AUTO_CONTACT
+        value: "true"
+      - key: REMINDER_AFTER_SECONDS
+        value: "1800"
+      - key: HANDOFF_AFTER_REMINDER_SECONDS
+        value: "1800"
+      - key: OPS_CONTACT
+        value: 1800-266-0000
+      - key: LOG_LEVEL
+        value: INFO

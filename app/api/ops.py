@@ -1,0 +1,466 @@
+"""Ops console API (M5, ARCHITECTURE §7.3).
+
+The 40-person NDR desk uses these endpoints (through web/console.html) to watch
+every conversation live, take one over, send messages, trigger write-backs by
+hand and see the pilot KPIs.
+
+Auth: when ``OPS_TOKEN`` is configured every endpoint requires it, either as
+the ``X-Ops-Token`` header or as ``?token=`` (EventSource cannot set headers).
+
+The agent engine, the TMS client and the ingestion module are imported lazily
+inside the handlers: they are separate modules with their own lifecycles, and
+this keeps the router importable (and testable) on its own.
+"""
+from __future__ import annotations
+
+import asyncio
+import dataclasses
+import hmac
+import importlib
+import json
+import logging
+import time
+from types import ModuleType
+from typing import Any, AsyncIterator, Literal
+
+from fastapi import APIRouter, Depends, HTTPException, Query, Request
+from fastapi.responses import StreamingResponse
+from pydantic import BaseModel, Field
+
+from app import db
+from app.brands import all_brands, default_brand_config
+from app.config import settings
+from app.metrics import compute_metrics
+
+log = logging.getLogger(__name__)
+
+OPEN_STATUSES = ("active", "needs_ops")
+PREVIEW_CHARS = 140
+
+# Live TMS lookups from the console are cached briefly: the TMS allows only
+# 30 requests/min per key and customer-facing write-backs must not queue behind
+# ops staff clicking around.
+TMS_LOOKUP_TIMEOUT_SECONDS = 8.0
+TMS_CACHE_TTL_SECONDS = 15.0
+# SSE cadence.
+STREAM_CHECK_SECONDS = 2.0
+STREAM_HEARTBEAT_SECONDS = 15.0
+
+_shipment_cache: dict[tuple[str, str], tuple[float, dict[str, Any]]] = {}
+
+
+def require_ops_token(request: Request) -> None:
+    """Reject the request with 401 unless it carries the configured ops token."""
+    expected = settings.ops_token
+    if not expected:
+        return
+    supplied = request.headers.get("x-ops-token") or request.query_params.get("token") or ""
+    if not hmac.compare_digest(supplied.encode(), expected.encode()):
+        raise HTTPException(status_code=401, detail="missing or invalid ops token")
+
+
+router = APIRouter(prefix="/api/ops", tags=["ops"], dependencies=[Depends(require_ops_token)])
+
+
+# ---------------------------------------------------------------------------
+# Request bodies
+# ---------------------------------------------------------------------------
+
+class AgentBody(BaseModel):
+    agent: str = Field(min_length=1, max_length=64)
+
+
+class AgentMessageBody(AgentBody):
+    text: str = Field(min_length=1, max_length=2000)
+
+
+class AgentActionBody(AgentBody):
+    action: Literal["reattempt", "address", "payment_mode", "rto", "opt_out"]
+    payload: dict[str, Any] = Field(default_factory=dict)
+
+
+class SimulateBody(BaseModel):
+    reason_code: Literal["CUSTOMER_NOT_REACHABLE", "ADDRESS_ISSUE", "FUTURE_DELIVERY_REQUESTED",
+                         "CUSTOMER_REFUSED", "COD_NOT_READY"] = "CUSTOMER_NOT_REACHABLE"
+    language: Literal["en", "hi", "ta"] = "en"
+    customer_name: str = Field(default="Test Customer", min_length=1, max_length=80)
+
+
+# ---------------------------------------------------------------------------
+# Conversations
+# ---------------------------------------------------------------------------
+
+@router.get("/conversations")
+def list_conversations(
+    status: str | None = None,
+    mode: str | None = None,
+    brand: str | None = None,
+    reason_code: str | None = None,
+    language: str | None = None,
+    outcome: str | None = None,
+    q: str | None = Query(default=None, max_length=64),
+    limit: int = Query(default=100, ge=1, le=500),
+    offset: int = Query(default=0, ge=0),
+) -> dict[str, Any]:
+    """Live list for the left pane: filtered conversation summaries plus the total count."""
+    filters = {"status": status, "mode": mode, "brand": brand, "reason_code": reason_code,
+               "language": language, "outcome": outcome, "q": q}
+    rows = db.list_conversations(**filters, limit=limit, offset=offset)
+    return {"items": _summaries(rows), "total": _count_conversations(**filters)}
+
+
+@router.get("/conversations/{conversation_id}")
+async def get_conversation(conversation_id: str, include_tms: bool = True) -> dict[str, Any]:
+    """Everything the desk needs about one conversation.
+
+    ``include_tms=false`` skips the live TMS lookup (the console uses it for
+    background refreshes to save TMS rate-limit budget).
+    """
+    conv = _conversation_or_404(conversation_id)
+    detail: dict[str, Any] = {
+        "conversation": conv,
+        "messages": db.list_messages(conversation_id),
+        "ndr": _masked_ndr(conv),
+        "timeline": db.list_timeline(awb=conv["awb"]),
+        "writebacks": [w for w in db.list_writebacks(awb=conv["awb"]) if w["tenant"] == conv["tenant"]],
+    }
+    if include_tms:
+        detail["tms"] = await _live_shipment(conv)
+    return detail
+
+
+@router.get("/timeline/{awb}")
+def get_timeline(awb: str) -> dict[str, Any]:
+    """Our per-shipment timeline and write-back ledger."""
+    return {"awb": awb, "events": db.list_timeline(awb=awb), "writebacks": db.list_writebacks(awb=awb)}
+
+
+@router.post("/conversations/{conversation_id}/takeover")
+async def takeover(conversation_id: str, body: AgentBody) -> dict[str, Any]:
+    """A human agent takes the conversation; the bot goes silent."""
+    _conversation_or_404(conversation_id)
+    return await _call_engine("takeover", conversation_id, body.agent)
+
+
+@router.post("/conversations/{conversation_id}/release")
+async def release(conversation_id: str, body: AgentBody) -> dict[str, Any]:
+    """Hand the conversation back to the bot."""
+    _conversation_or_404(conversation_id)
+    return await _call_engine("release", conversation_id, body.agent)
+
+
+@router.post("/conversations/{conversation_id}/messages")
+async def agent_message(conversation_id: str, body: AgentMessageBody) -> dict[str, Any]:
+    """Send a message to the customer as a human agent."""
+    _conversation_or_404(conversation_id)
+    return await _call_engine("agent_send", conversation_id, body.agent, body.text)
+
+
+@router.post("/conversations/{conversation_id}/actions")
+async def agent_action(conversation_id: str, body: AgentActionBody) -> dict[str, Any]:
+    """Agent-triggered write-back (re-attempt, address, prepaid, RTO, opt-out).
+
+    A TMS rejection is not an HTTP error: the result comes back with
+    ``ok=false`` and the TMS error code so the console can show it.
+    """
+    conv = _conversation_or_404(conversation_id)
+    result = await _call_engine("ops_action", conversation_id, body.agent, body.action, body.payload)
+    _shipment_cache.pop((conv["tenant"], conv["awb"]), None)
+    return {"result": _as_dict(result), "conversation": db.get_conversation(conversation_id)}
+
+
+# ---------------------------------------------------------------------------
+# KPIs and configuration
+# ---------------------------------------------------------------------------
+
+@router.get("/metrics")
+def metrics(
+    brand: str | None = None,
+    reason_code: str | None = None,
+    language: str | None = None,
+    channel: str | None = None,
+    since: str | None = None,
+    until: str | None = None,
+) -> dict[str, Any]:
+    """Pilot KPIs (ARCHITECTURE §8), optionally narrowed by brand / reason / language / channel / time."""
+    return compute_metrics({"brand": brand, "reason_code": reason_code, "language": language,
+                            "channel": channel, "since": since, "until": until})
+
+
+@router.get("/brands")
+def brands() -> dict[str, Any]:
+    """Configured brand policies and the default applied to unknown brands."""
+    return {"items": [b.to_dict() for b in all_brands()], "default": default_brand_config().to_dict()}
+
+
+# ---------------------------------------------------------------------------
+# Sandbox helpers
+# ---------------------------------------------------------------------------
+
+@router.post("/simulate")
+async def simulate(body: SimulateBody) -> dict[str, Any]:
+    """Create a fresh sandbox NDR in the TMS, ingest it and return its customer chat URL."""
+    api_key = _default_api_key()
+    client_mod, ingest_mod = _tms_client(), _module("app.tms.ingest")
+    db.register_tenant(api_key)
+    try:
+        ndr = await client_mod.get_client(api_key).create_sandbox_ndr(
+            body.reason_code, body.language, body.customer_name)
+    except client_mod.TMSError as exc:
+        raise HTTPException(status_code=502, detail=f"TMS could not create a sandbox NDR: {exc.message}") from exc
+
+    conversation_id = await ingest_mod.ingest_ndr(ndr, api_key, "sandbox")
+    if conversation_id is None:
+        existing = db.find_active_conversation(ndr["awb"], db.tenant_of(api_key))
+        if existing is not None:
+            conversation_id = existing["id"]
+        else:
+            started = await _engine().start_conversation(ndr, api_key, channel="web")
+            conversation_id = started["conversation"]["id"]
+    return {"conversation_id": conversation_id, "awb": ndr["awb"], "chat_url": f"/chat/{conversation_id}"}
+
+
+@router.post("/poll")
+async def poll() -> dict[str, Any]:
+    """Run one TMS poll cycle now instead of waiting for the background loop."""
+    api_key = _default_api_key()
+    client_mod, ingest_mod = _tms_client(), _module("app.tms.ingest")
+    try:
+        new = await ingest_mod.poll_once(api_key)
+    except client_mod.TMSError as exc:
+        raise HTTPException(status_code=502, detail=f"TMS poll failed: {exc.message}") from exc
+    return {"new_ndrs": new}
+
+
+# ---------------------------------------------------------------------------
+# Live updates
+# ---------------------------------------------------------------------------
+
+@router.get("/stream")
+async def stream(request: Request) -> StreamingResponse:
+    """Server-sent events: ``{"version": ...}`` whenever conversations change."""
+    return StreamingResponse(
+        change_events(request.is_disconnected),
+        media_type="text/event-stream",
+        headers={"Cache-Control": "no-cache", "X-Accel-Buffering": "no", "Connection": "keep-alive"},
+    )
+
+
+def change_version() -> str:
+    """A cheap fingerprint that changes whenever a conversation, message or timeline event changes."""
+    row = db.query_one(
+        "SELECT (SELECT MAX(updated_at) FROM conversations) AS conv, "
+        "(SELECT MAX(id) FROM messages) AS msg, "
+        "(SELECT MAX(id) FROM timeline_events) AS tl"
+    ) or {}
+    return f"{row.get('conv') or ''}|{row.get('msg') or 0}|{row.get('tl') or 0}"
+
+
+async def change_events(is_disconnected: Any) -> AsyncIterator[str]:
+    """Yield SSE frames: a version event on start and on every change, a comment as heartbeat.
+
+    ``is_disconnected`` is an async callable (``Request.is_disconnected``);
+    the generator ends once it returns True.
+    """
+    yield "retry: 3000\n\n"
+    last_version: str | None = None
+    last_sent = time.monotonic()
+    while not await is_disconnected():
+        version = change_version()
+        now = time.monotonic()
+        if version != last_version:
+            last_version = version
+            last_sent = now
+            yield f"data: {json.dumps({'version': version})}\n\n"
+        elif now - last_sent >= STREAM_HEARTBEAT_SECONDS:
+            last_sent = now
+            yield ": heartbeat\n\n"
+        await asyncio.sleep(STREAM_CHECK_SECONDS)
+
+
+# ---------------------------------------------------------------------------
+# Internals
+# ---------------------------------------------------------------------------
+
+def _module(name: str) -> ModuleType:
+    return importlib.import_module(name)
+
+
+def _engine() -> ModuleType:
+    return _module("app.agent.engine")
+
+
+def _tms_client() -> ModuleType:
+    return _module("app.tms.client")
+
+
+def _default_api_key() -> str:
+    if not settings.tms_api_key:
+        raise HTTPException(status_code=503, detail="TMS_API_KEY is not configured")
+    return settings.tms_api_key
+
+
+def _conversation_or_404(conversation_id: str) -> dict[str, Any]:
+    conv = db.get_conversation(conversation_id)
+    if conv is None:
+        raise HTTPException(status_code=404, detail="conversation not found")
+    return conv
+
+
+async def _call_engine(name: str, *args: Any) -> Any:
+    """Call an engine coroutine, mapping its refusals to HTTP errors.
+
+    The engine raises ``LookupError`` for unknown conversations and
+    ``ValueError`` for operations that do not fit the conversation's state
+    (e.g. an agent message while the bot is in control).
+    """
+    try:
+        return await getattr(_engine(), name)(*args)
+    except LookupError as exc:
+        raise HTTPException(status_code=404, detail=str(exc) or "not found") from exc
+    except ValueError as exc:
+        raise HTTPException(status_code=409, detail=str(exc) or "not allowed in the current state") from exc
+
+
+def _as_dict(value: Any) -> Any:
+    if dataclasses.is_dataclass(value) and not isinstance(value, type):
+        return dataclasses.asdict(value)
+    return value
+
+
+def mask_phone(phone: str | None) -> str | None:
+    """Show only the last two digits: '9876543221' -> '••••••••21'."""
+    if not phone:
+        return phone
+    digits = "".join(ch for ch in phone if ch.isdigit())
+    return "•" * max(len(digits) - 2, 0) + digits[-2:]
+
+
+def _masked_ndr(conv: dict[str, Any]) -> dict[str, Any] | None:
+    ndr = db.get_ndr(conv["ndr_id"]) if conv.get("ndr_id") else None
+    if ndr is None:
+        ndr = db.get_ndr_by_awb(conv["awb"], conv["tenant"])
+    if ndr is None:
+        return None
+    ndr.pop("raw", None)  # the raw TMS payload carries the unmasked phone
+    ndr["phone"] = mask_phone(ndr.get("phone"))
+    return ndr
+
+
+async def _live_shipment(conv: dict[str, Any]) -> dict[str, Any]:
+    """GET /v1/shipments/{awb} from the TMS, or ``{"error": ...}`` when that is not possible."""
+    cache_key = (conv["tenant"], conv["awb"])
+    cached = _shipment_cache.get(cache_key)
+    if cached is not None and time.monotonic() - cached[0] < TMS_CACHE_TTL_SECONDS:
+        return cached[1]
+
+    api_key = db.api_key_for_tenant(conv["tenant"])
+    if not api_key:
+        return {"error": "no TMS API key is registered for this conversation's tenant"}
+    client_mod = _tms_client()
+    try:
+        shipment = await asyncio.wait_for(client_mod.get_client(api_key).get_shipment(conv["awb"]),
+                                          timeout=TMS_LOOKUP_TIMEOUT_SECONDS)
+    except client_mod.TMSNotFound:
+        return {"error": "shipment not found in the TMS"}
+    except client_mod.TMSError as exc:
+        log.warning("live TMS lookup failed for a console view: %s", exc.code or exc.status)
+        return {"error": f"TMS unavailable: {exc.message}"}
+    except asyncio.TimeoutError:
+        return {"error": "TMS did not answer in time"}
+    _shipment_cache[cache_key] = (time.monotonic(), shipment)
+    return shipment
+
+
+def _count_conversations(*, status: str | None, mode: str | None, brand: str | None, reason_code: str | None,
+                         language: str | None, outcome: str | None, q: str | None) -> int:
+    """Total matching the same filters as ``db.list_conversations`` (which has no count)."""
+    where: list[str] = []
+    params: list[Any] = []
+    for col, val in (("status", status), ("mode", mode), ("brand", brand), ("reason_code", reason_code),
+                     ("language", language), ("outcome", outcome)):
+        if val:
+            where.append(f"{col}=?")
+            params.append(val)
+    if q:
+        where.append("(awb LIKE ? OR id LIKE ?)")
+        params += [f"%{q}%", f"%{q}%"]
+    sql = "SELECT COUNT(*) AS n FROM conversations" + (" WHERE " + " AND ".join(where) if where else "")
+    row = db.query_one(sql, tuple(params))
+    return int(row["n"]) if row else 0
+
+
+def _summaries(rows: list[dict[str, Any]]) -> list[dict[str, Any]]:
+    """List-pane rows: no PII beyond the customer's first name."""
+    if not rows:
+        return []
+    ids = [r["id"] for r in rows]
+    marks = ",".join("?" * len(ids))
+    last_msgs = {
+        m["conversation_id"]: m
+        for m in db.query(
+            f"""SELECT m.conversation_id, m.sender, m.text, m.created_at FROM messages m
+                JOIN (SELECT conversation_id, MAX(id) AS mid FROM messages
+                      WHERE conversation_id IN ({marks}) GROUP BY conversation_id) x ON m.id = x.mid""",
+            tuple(ids),
+        )
+    }
+    ndr_ids = [r["ndr_id"] for r in rows if r.get("ndr_id")]
+    names = {
+        n["ndr_id"]: n["customer_name"]
+        for n in (db.query(f"SELECT ndr_id, customer_name FROM ndrs WHERE ndr_id IN ({','.join('?' * len(ndr_ids))})",
+                           tuple(ndr_ids)) if ndr_ids else [])
+    }
+    now = db.now_utc()
+    items = []
+    for r in rows:
+        last = last_msgs.get(r["id"])
+        full_name = (names.get(r.get("ndr_id")) or "").strip()
+        items.append({
+            "id": r["id"],
+            "awb": r["awb"],
+            "brand": r["brand"],
+            "reason_code": r["reason_code"],
+            "channel": r["channel"],
+            "language": r["language"],
+            "state": r["state"],
+            "status": r["status"],
+            "mode": r["mode"],
+            "assigned_to": r["assigned_to"],
+            "outcome": r["outcome"],
+            "customer_first_name": full_name.split()[0] if full_name else None,
+            "created_at": r["created_at"],
+            "updated_at": r["updated_at"],
+            "first_contact_at": r["first_contact_at"],
+            "resolved_at": r["resolved_at"],
+            "last_message": {
+                "sender": last["sender"],
+                "text": _preview(last["text"]),
+                "created_at": last["created_at"],
+            } if last else None,
+            "minutes_waiting": _minutes_waiting(r, last, now),
+        })
+    return items
+
+
+def _preview(text: str) -> str:
+    flat = " ".join(text.split())
+    return flat if len(flat) <= PREVIEW_CHARS else flat[: PREVIEW_CHARS - 1] + "…"
+
+
+def _minutes_waiting(conv: dict[str, Any], last: dict[str, Any] | None, now: Any) -> int | None:
+    """How long someone has been waiting on us, for open conversations.
+
+    The customer is waiting when their message is the latest one; a
+    conversation in the ops queue is waiting on the desk since it was last
+    updated (handed off). Otherwise None.
+    """
+    if conv["status"] not in OPEN_STATUSES:
+        return None
+    if last is not None and last["sender"] == "customer":
+        since = db.parse_iso(last["created_at"])
+    elif conv["status"] == "needs_ops" or conv["mode"] == "human":
+        since = db.parse_iso(conv["updated_at"])
+    else:
+        return None
+    return max(int((now - since).total_seconds() // 60), 0) if since else None

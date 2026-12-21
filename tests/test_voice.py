@@ -1,0 +1,358 @@
+"""Tests for the outbound voice call (app/voice.py) and its Twilio callback (app/api/voice.py).
+
+Twilio is replaced by `httpx.MockTransport`; the write-back is either
+monkeypatched or, in the end-to-end test, runs against the in-process fake TMS.
+"""
+from __future__ import annotations
+
+import base64
+from datetime import date
+from pathlib import Path
+from types import SimpleNamespace
+from urllib.parse import parse_qs
+
+import httpx
+import pytest
+from fastapi import FastAPI
+
+from app import db, voice, writeback
+from app.agent import dates
+from app.api import voice as voice_api
+from app.config import settings
+
+TUESDAY = date(2026, 12, 22)
+API_KEY = "sk_test_voice"
+BASE_URL = "https://ndr.example.com"
+DEMO_TO = "+919999900000"
+CUSTOMER_PHONE = "9876543210"
+
+
+@pytest.fixture
+def voice_env(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    monkeypatch.setattr(settings, "database_path", str(tmp_path / "voice.db"))
+    db.init_db(str(tmp_path / "voice.db"))
+    for name, value in {
+        "voice_enabled": True,
+        "twilio_account_sid": "ACtest123",
+        "twilio_auth_token": "twilio-secret",
+        "twilio_from_number": "+15005550006",
+        "voice_demo_to_number": DEMO_TO,
+        "public_base_url": BASE_URL,
+        "ops_contact": "1800-266-0000",
+    }.items():
+        monkeypatch.setattr(settings, name, value)
+    monkeypatch.setattr(dates, "ist_today", lambda: TUESDAY)
+
+
+def make_conversation(language: str | None = "hinglish", *, api_key: str = API_KEY,
+                      awb: str = "DLVVOICE0001") -> dict:
+    tenant = db.register_tenant(api_key)
+    ndr = {
+        "ndr_id": f"NDR-{awb}", "awb": awb, "brand": "Bewakoof", "reason_code": "CUSTOMER_NOT_REACHABLE",
+        "payment_mode": "COD", "cod_amount": 1299,
+        "customer": {"name": "Asha Verma", "phone": CUSTOMER_PHONE, "preferred_language": language},
+        "address": {"line1": "12, MG Road", "city": "Pune", "pincode": "411021"},
+    }
+    db.upsert_ndr(ndr, tenant, "test")
+    return db.create_conversation(ndr=ndr, tenant=tenant, channel="web", language=language or "en")
+
+
+class FakeTwilio:
+    """Records the Calls.json request and answers like Twilio."""
+
+    def __init__(self, status: int = 201) -> None:
+        self.status = status
+        self.requests: list[httpx.Request] = []
+
+    def handle(self, request: httpx.Request) -> httpx.Response:
+        self.requests.append(request)
+        if self.status >= 300:
+            return httpx.Response(self.status, json={"code": 20003, "message": "Authenticate"})
+        return httpx.Response(self.status, json={"sid": "CA0123456789abcdef", "status": "queued"})
+
+    @property
+    def transport(self) -> httpx.MockTransport:
+        return httpx.MockTransport(self.handle)
+
+
+# ---------------------------------------------------------------------------
+# place_call
+# ---------------------------------------------------------------------------
+
+async def test_no_call_when_voice_disabled(voice_env, monkeypatch):
+    monkeypatch.setattr(settings, "voice_enabled", False)
+    twilio = FakeTwilio()
+    conv = make_conversation()
+    result = await voice.place_call(conv, db.get_ndr(conv["ndr_id"]), transport=twilio.transport)
+    assert result == {"placed": False, "reason": "disabled"}
+    assert twilio.requests == []
+
+
+async def test_no_call_without_credentials(voice_env, monkeypatch):
+    monkeypatch.setattr(settings, "twilio_auth_token", "")
+    twilio = FakeTwilio()
+    conv = make_conversation()
+    result = await voice.place_call(conv, db.get_ndr(conv["ndr_id"]), transport=twilio.transport)
+    assert result == {"placed": False, "reason": "not_configured"}
+    assert twilio.requests == []
+
+
+async def test_no_call_after_opt_out(voice_env):
+    twilio = FakeTwilio()
+    conv = make_conversation()
+    db.add_optout(CUSTOMER_PHONE, conv["awb"], conv["tenant"])
+    result = await voice.place_call(conv, db.get_ndr(conv["ndr_id"]), transport=twilio.transport)
+    assert result == {"placed": False, "reason": "opted_out"}
+    assert twilio.requests == []
+
+
+async def test_call_request_goes_to_twilio_with_demo_number_and_menu(voice_env):
+    twilio = FakeTwilio()
+    conv = make_conversation("hinglish")
+    result = await voice.place_call(conv, db.get_ndr(conv["ndr_id"]), transport=twilio.transport)
+
+    assert result == {"placed": True, "sid": "CA0123456789abcdef"}
+    [req] = twilio.requests
+    assert req.method == "POST"
+    assert str(req.url) == "https://api.twilio.com/2010-04-01/Accounts/ACtest123/Calls.json"
+    assert req.headers["authorization"] == "Basic " + base64.b64encode(b"ACtest123:twilio-secret").decode()
+    form = {k: v[0] for k, v in parse_qs(req.content.decode()).items()}
+    assert form["To"] == DEMO_TO
+    assert form["From"] == "+15005550006"
+    assert CUSTOMER_PHONE not in req.content.decode()
+
+    twiml = form["Twiml"]
+    assert twiml.startswith('<?xml version="1.0" encoding="UTF-8"?><Response><Gather input="dtmf speech"')
+    assert f'action="{BASE_URL}/api/voice/gather/{conv["id"]}?attempt=1"' in twiml
+    assert 'language="hi-IN"' in twiml  # Hinglish customers hear Hindi
+    assert "बुधवार, 23 दिसंबर" in twiml  # Tue 22 Dec -> menu offers Wed 23 Dec
+    assert "Bewakoof" in twiml and "1 दबाएँ" in twiml
+    assert twiml.endswith("</Gather>"
+                          f'<Redirect method="POST">{BASE_URL}/api/voice/gather/{conv["id"]}?attempt=1</Redirect>'
+                          "</Response>")
+
+    [event] = [e for e in db.list_timeline(conversation_id=conv["id"]) if e["type"] == "VOICE_CALL_PLACED"]
+    assert event["detail"] == {"call_sid": "CA0123456789abcdef", "language": "hi",
+                               "menu_date": "2026-12-23", "demo_routed": True}
+    assert CUSTOMER_PHONE not in str(event) and DEMO_TO not in str(event)
+
+
+@pytest.mark.parametrize(("language", "code", "snippet"), [
+    ("ta", "ta-IN", "புதன், 23 டிசம்பர்"),
+    ("en", "en-IN", "Press 1 for delivery on Wed, 23 Dec morning"),
+    (None, "en-IN", "Press 1"),
+])
+async def test_call_language_follows_conversation(voice_env, language, code, snippet):
+    twilio = FakeTwilio()
+    conv = make_conversation(language)
+    await voice.place_call(conv, db.get_ndr(conv["ndr_id"]), transport=twilio.transport)
+    twiml = parse_qs(twilio.requests[0].content.decode())["Twiml"][0]
+    assert f'language="{code}"' in twiml and snippet in twiml
+
+
+async def test_call_by_conversation_id_loads_from_db(voice_env):
+    twilio = FakeTwilio()
+    conv = make_conversation()
+    assert (await voice.place_call(conv["id"], transport=twilio.transport))["placed"] is True
+    assert await voice.place_call("conv_missing", transport=twilio.transport) == {
+        "placed": False, "reason": "unknown_conversation"}
+
+
+async def test_twilio_errors_are_reported_not_raised(voice_env):
+    conv = make_conversation()
+    ndr = db.get_ndr(conv["ndr_id"])
+    assert await voice.place_call(conv, ndr, transport=FakeTwilio(status=401).transport) == {
+        "placed": False, "reason": "twilio_http_401"}
+
+    def boom(request: httpx.Request) -> httpx.Response:
+        raise httpx.ConnectError("down", request=request)
+
+    assert await voice.place_call(conv, ndr, transport=httpx.MockTransport(boom)) == {
+        "placed": False, "reason": "network_error"}
+    assert not [e for e in db.list_timeline(conversation_id=conv["id"]) if e["type"] == "VOICE_CALL_PLACED"]
+
+
+# ---------------------------------------------------------------------------
+# Choice parsing
+# ---------------------------------------------------------------------------
+
+@pytest.mark.parametrize(("digits", "speech", "expected"), [
+    ("1", None, "1"), ("2", "", "2"), ("9", None, "9"), ("3", None, "3"), ("5", None, None), ("#", None, None),
+    (None, "two", "2"), (None, "Press 1.", "1"), (None, "दो", "2"), (None, "ஒன்பது", "9"),
+    (None, "teen", "3"), (None, "1 or 2", None), (None, "kal subah", None), (None, None, None),
+])
+def test_parse_choice(digits, speech, expected):
+    assert voice_api.parse_choice(digits, speech) == expected
+
+
+# ---------------------------------------------------------------------------
+# Gather callback
+# ---------------------------------------------------------------------------
+
+def _client() -> httpx.AsyncClient:
+    app = FastAPI()
+    app.include_router(voice_api.router)
+    return httpx.AsyncClient(transport=httpx.ASGITransport(app=app), base_url="http://testserver")
+
+
+async def post_gather(conversation_id: str, form: dict[str, str], *, attempt: int = 1,
+                      signature: str | None = None) -> httpx.Response:
+    path = f"/api/voice/gather/{conversation_id}?attempt={attempt}"
+    params = list(form.items())
+    if signature is None:
+        signature = voice_api.twilio_signature(BASE_URL + path, params, settings.twilio_auth_token)
+    async with _client() as client:
+        return await client.post(path, data=form, headers={"X-Twilio-Signature": signature})
+
+
+@pytest.fixture
+def performed(monkeypatch: pytest.MonkeyPatch) -> list[dict]:
+    """Replace the write-back with a recorder that reports success."""
+    calls: list[dict] = []
+
+    async def fake_perform(**kwargs):
+        calls.append(kwargs)
+        return SimpleNamespace(ok=True, status="succeeded", error_code=None)
+
+    monkeypatch.setattr(writeback, "perform", fake_perform)
+    return calls
+
+
+async def test_digit_1_books_next_valid_morning(voice_env, performed):
+    conv = make_conversation("hinglish")
+    resp = await post_gather(conv["id"], {"CallSid": "CA1", "Digits": "1"})
+
+    assert resp.status_code == 200
+    assert resp.headers["content-type"].startswith("application/xml")
+    assert performed == [{
+        "conversation_id": conv["id"], "awb": conv["awb"], "api_key": API_KEY, "action": "reattempt",
+        "payload": {"date": "2026-12-23", "slot": "morning"}, "actor": "voice",
+    }]
+    assert "<Hangup/>" in resp.text and "बुधवार, 23 दिसंबर" in resp.text and "सुबह" in resp.text
+    after = db.get_conversation(conv["id"])
+    assert (after["status"], after["outcome"], after["state"]) == ("resolved", "reattempt", "DONE")
+    assert after["outcome_detail"] == {"date": "2026-12-23", "slot": "morning"}
+    assert after["resolved_at"]
+
+
+async def test_digit_2_books_evening_on_announced_day(voice_env, performed, monkeypatch):
+    conv = make_conversation("en")
+    # The call announced Thursday; the callback keeps that day while it is still bookable.
+    db.add_timeline(conv["awb"], "VOICE_CALL_PLACED", {"menu_date": "2026-12-24"}, conversation_id=conv["id"])
+    resp = await post_gather(conv["id"], {"Digits": "2"})
+    assert performed[0]["payload"] == {"date": "2026-12-24", "slot": "evening"}
+    assert "Thu, 24 Dec, evening" in resp.text
+
+
+async def test_stale_announced_day_falls_back_to_next_valid(voice_env, performed, monkeypatch):
+    conv = make_conversation("en")
+    db.add_timeline(conv["awb"], "VOICE_CALL_PLACED", {"menu_date": "2026-12-23"}, conversation_id=conv["id"])
+    monkeypatch.setattr(dates, "ist_today", lambda: date(2026, 12, 26))  # Saturday; Sunday is skipped
+    await post_gather(conv["id"], {"Digits": "1"})
+    assert performed[0]["payload"] == {"date": "2026-12-28", "slot": "morning"}
+
+
+async def test_digit_9_confirms_return(voice_env, performed):
+    conv = make_conversation("ta")
+    resp = await post_gather(conv["id"], {"Digits": "9"})
+    assert performed[0]["action"] == "rto" and performed[0]["payload"]["reason"]
+    assert 'language="ta-IN"' in resp.text and "<Hangup/>" in resp.text
+    assert db.get_conversation(conv["id"])["outcome"] == "rto"
+
+
+async def test_digit_3_hands_to_ops_without_writing(voice_env, performed):
+    conv = make_conversation("en")
+    resp = await post_gather(conv["id"], {"Digits": "3"})
+    assert performed == []
+    assert db.get_conversation(conv["id"])["status"] == "needs_ops"
+    assert "1800-266-0000" in resp.text and "<Hangup/>" in resp.text
+    handed = [e for e in db.list_timeline(conversation_id=conv["id"]) if e["type"] == "HANDED_TO_OPS"]
+    assert handed[0]["detail"]["reason"] == "customer_request"
+
+
+async def test_unknown_choice_reprompts_once_then_hands_off(voice_env, performed):
+    conv = make_conversation("en")
+    first = await post_gather(conv["id"], {"Digits": "7"})
+    assert "Sorry, I didn't catch that." in first.text
+    assert f'action="{BASE_URL}/api/voice/gather/{conv["id"]}?attempt=2"' in first.text
+    assert db.get_conversation(conv["id"])["status"] == "active"
+
+    second = await post_gather(conv["id"], {}, attempt=2)  # silence: Twilio follows the <Redirect>
+    assert "<Gather" not in second.text and "<Hangup/>" in second.text
+    assert db.get_conversation(conv["id"])["status"] == "needs_ops"
+    assert performed == []
+
+
+async def test_failed_writeback_goes_to_ops(voice_env, monkeypatch):
+    async def rejected(**kwargs):
+        return SimpleNamespace(ok=False, status="rejected", error_code="ALREADY_RTO")
+
+    monkeypatch.setattr(writeback, "perform", rejected)
+    conv = make_conversation("hi")
+    resp = await post_gather(conv["id"], {"Digits": "1"})
+    after = db.get_conversation(conv["id"])
+    assert after["status"] == "needs_ops" and after["outcome"] is None
+    assert "1800-266-0000" in resp.text
+    handed = [e for e in db.list_timeline(conversation_id=conv["id"]) if e["type"] == "HANDED_TO_OPS"]
+    assert handed[0]["detail"] == {"channel": "voice", "reason": "writeback_rejected", "error_code": "ALREADY_RTO"}
+
+
+async def test_human_mode_records_choice_for_the_agent(voice_env, performed):
+    conv = make_conversation("en")
+    db.update_conversation(conv["id"], mode="human")
+    await post_gather(conv["id"], {"Digits": "1"})
+    assert performed == []
+    handed = [e for e in db.list_timeline(conversation_id=conv["id"]) if e["type"] == "HANDED_TO_OPS"]
+    assert handed[0]["detail"]["reason"] == "human_mode" and handed[0]["detail"]["choice"] == "1"
+
+
+async def test_resolved_or_opted_out_conversation_is_not_written_again(voice_env, performed):
+    conv = make_conversation("en")
+    db.update_conversation(conv["id"], status="resolved")
+    resp = await post_gather(conv["id"], {"Digits": "1"})
+    assert "already done" in resp.text and performed == []
+
+    db.update_conversation(conv["id"], status="opted_out")
+    resp = await post_gather(conv["id"], {"Digits": "1"})
+    assert resp.text.endswith("<Response><Hangup/></Response>") and performed == []
+
+
+async def test_rejects_bad_signature_unknown_conversation_and_disabled_voice(voice_env, performed, monkeypatch):
+    conv = make_conversation("en")
+    assert (await post_gather(conv["id"], {"Digits": "1"}, signature="forged")).status_code == 403
+    assert (await post_gather("conv_missing", {"Digits": "1"})).status_code == 404
+    monkeypatch.setattr(settings, "voice_enabled", False)
+    assert (await post_gather(conv["id"], {"Digits": "1"})).status_code == 404
+    assert performed == []
+
+
+def test_twilio_signature_matches_reference_algorithm():
+    # Example from Twilio's security documentation.
+    url = "https://mycompany.com/myapp.php?foo=1&bar=2"
+    params = [("CallSid", "CA1234567890ABCDE"), ("Caller", "+12349013030"), ("Digits", "1234"),
+              ("From", "+12349013030"), ("To", "+18005551212")]
+    assert voice_api.twilio_signature(url, params, "12345") == "0/KCTR6DLpKmkAf8muzZqo1nDgQ="
+
+
+# ---------------------------------------------------------------------------
+# End to end against the fake TMS: a retried callback never double-books
+# ---------------------------------------------------------------------------
+
+async def test_retried_callback_books_exactly_once(fake_tms, add_ndr, voice_env, monkeypatch):
+    from tests.conftest import API_KEY as TMS_KEY
+
+    ndr = add_ndr("CUSTOMER_NOT_REACHABLE", "hi")
+    tenant = db.register_tenant(TMS_KEY)
+    db.upsert_ndr(ndr, tenant, "test")
+    conv = db.create_conversation(ndr=ndr, tenant=tenant, channel="web", language="hi")
+    fake_tms.lose_responses("reattempt", 1)  # the TMS commits the booking but the response is lost
+
+    first = await post_gather(conv["id"], {"Digits": "2"})
+    again = await post_gather(conv["id"], {"Digits": "2"})
+
+    assert first.status_code == again.status_code == 200
+    assert "शाम" in first.text and "पहले ही" in again.text
+    shipment = fake_tms.shipment(ndr["awb"])
+    assert shipment["next_attempt"] == {"date": "2026-12-23", "slot": "evening"}
+    assert fake_tms.count_events(ndr["awb"], "REATTEMPT_SCHEDULED") == 1
+    assert fake_tms.double_booked() == []

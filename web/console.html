@@ -1,0 +1,213 @@
+<!doctype html>
+<html lang="en">
+<head>
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1">
+  <meta name="color-scheme" content="light dark">
+  <title>NDR Desk · Dellivery</title>
+  <link rel="stylesheet" href="/static/console.css">
+  <script src="/static/console.js" defer></script>
+</head>
+<body>
+  <a class="skip-link" href="#chat-pane">Skip to conversation</a>
+
+  <header class="topbar">
+    <div class="brandmark">
+      <span class="logo" aria-hidden="true">D</span>
+      <div>
+        <h1>NDR Desk</h1>
+        <p class="subtle">Dellivery rescue agent</p>
+      </div>
+    </div>
+
+    <section class="kpis" aria-label="Pilot KPIs">
+      <div class="kpi"><span class="kpi-label">Contacted</span><span class="kpi-value" id="kpi-contacted">–</span></div>
+      <div class="kpi"><span class="kpi-label">Resolved</span><span class="kpi-value" id="kpi-resolved">–</span></div>
+      <div class="kpi kpi-hero"><span class="kpi-label">Rescued</span><span class="kpi-value" id="kpi-rescued">–</span><span class="kpi-sub" id="kpi-rescued-sub"></span></div>
+      <div class="kpi"><span class="kpi-label">Median to resolve</span><span class="kpi-value" id="kpi-ttr">–</span><span class="kpi-sub" id="kpi-ttr-sub"></span></div>
+      <div class="kpi"><span class="kpi-label">₹ per rescued</span><span class="kpi-value" id="kpi-cost">–</span><span class="kpi-sub" id="kpi-cost-sub"></span></div>
+      <button class="kpi kpi-action" type="button" id="kpi-needs-ops" data-filter-status="needs_ops" title="Show conversations waiting for the desk">
+        <span class="kpi-label">Needs ops</span><span class="kpi-value" id="kpi-needs">–</span>
+      </button>
+      <button class="kpi kpi-action" type="button" id="kpi-human-active" data-filter-mode="human" title="Show conversations handled by a person">
+        <span class="kpi-label">Human active</span><span class="kpi-value" id="kpi-human">–</span>
+      </button>
+    </section>
+
+    <div class="top-actions">
+      <span class="live" id="live-indicator" role="status"><span class="dot" aria-hidden="true"></span><span id="live-text">Connecting…</span></span>
+      <label class="agent-name">
+        <span class="visually-hidden">Your name (recorded on every action)</span>
+        <input id="agent-name" type="text" autocomplete="name" placeholder="Your name" maxlength="64">
+      </label>
+      <button type="button" class="btn" id="btn-poll">Poll TMS now</button>
+      <button type="button" class="btn btn-primary" id="btn-simulate">Simulate NDR</button>
+    </div>
+  </header>
+
+  <div class="token-banner" id="token-banner" hidden>
+    <form id="token-form">
+      <label for="token-input">This desk is protected. Enter the ops token:</label>
+      <input id="token-input" type="password" autocomplete="current-password" required>
+      <button class="btn btn-primary" type="submit">Unlock</button>
+    </form>
+  </div>
+
+  <nav class="pane-tabs" aria-label="Panels">
+    <button type="button" data-pane="list-pane" aria-pressed="true">Queue</button>
+    <button type="button" data-pane="chat-pane" aria-pressed="false">Conversation</button>
+    <button type="button" data-pane="ship-pane" aria-pressed="false">Shipment</button>
+  </nav>
+
+  <main class="desk">
+    <!-- Left: filters + live list -->
+    <aside class="pane list-pane is-active" id="list-pane" aria-label="Conversations">
+      <form class="filters" id="filters" role="search">
+        <label class="search">
+          <span class="visually-hidden">Search by AWB or conversation id</span>
+          <input type="search" name="q" placeholder="Search AWB…  ( / )" autocomplete="off" spellcheck="false">
+        </label>
+        <div class="filter-grid">
+          <label><span>Status</span>
+            <select name="status">
+              <option value="">Any</option>
+              <option value="active">Active</option>
+              <option value="needs_ops">Needs ops</option>
+              <option value="resolved">Resolved</option>
+              <option value="closed">Closed</option>
+              <option value="opted_out">Opted out</option>
+              <option value="failed">Failed</option>
+            </select>
+          </label>
+          <label><span>Mode</span>
+            <select name="mode">
+              <option value="">Any</option>
+              <option value="bot">Bot</option>
+              <option value="human">Human</option>
+            </select>
+          </label>
+          <label><span>Brand</span>
+            <select name="brand" id="filter-brand"><option value="">Any</option></select>
+          </label>
+          <label><span>Reason</span>
+            <select name="reason_code">
+              <option value="">Any</option>
+              <option value="CUSTOMER_NOT_REACHABLE">Not reachable</option>
+              <option value="ADDRESS_ISSUE">Address issue</option>
+              <option value="FUTURE_DELIVERY_REQUESTED">Future delivery</option>
+              <option value="CUSTOMER_REFUSED">Refused</option>
+              <option value="COD_NOT_READY">COD not ready</option>
+            </select>
+          </label>
+          <label><span>Language</span>
+            <select name="language">
+              <option value="">Any</option>
+              <option value="en">English</option>
+              <option value="hi">Hindi</option>
+              <option value="hinglish">Hinglish</option>
+              <option value="ta">Tamil</option>
+            </select>
+          </label>
+          <label><span>Outcome</span>
+            <select name="outcome">
+              <option value="">Any</option>
+              <option value="reattempt">Re-attempt</option>
+              <option value="address_update">Address updated</option>
+              <option value="prepaid">Prepaid</option>
+              <option value="rto">RTO</option>
+              <option value="opt_out">Opted out</option>
+              <option value="closed_abuse">Closed (abuse)</option>
+              <option value="no_reply">No reply</option>
+            </select>
+          </label>
+        </div>
+        <div class="filter-foot">
+          <span class="subtle" id="list-count" aria-live="polite"></span>
+          <button type="reset" class="btn btn-link">Clear filters</button>
+        </div>
+      </form>
+      <ul class="conv-list" id="conv-list" aria-label="Conversation list"></ul>
+      <button type="button" class="btn btn-block" id="btn-more" hidden>Load more</button>
+    </aside>
+
+    <!-- Center: conversation -->
+    <section class="pane chat-pane" id="chat-pane" aria-label="Conversation" tabindex="-1">
+      <div class="empty-state" id="chat-empty">
+        <p class="empty-title">Pick a conversation</p>
+        <p class="subtle">Live conversations appear on the left as NDRs come in. Use <strong>Simulate NDR</strong> to create one in the sandbox.</p>
+      </div>
+
+      <div class="chat" id="chat" hidden>
+        <header class="chat-head">
+          <div class="chat-title">
+            <h2 id="chat-name"></h2>
+            <p class="subtle" id="chat-meta"></p>
+            <div class="chips" id="chat-chips"></div>
+          </div>
+          <div class="chat-head-actions">
+            <a class="btn" id="link-customer-view" target="_blank" rel="noopener">Open customer view</a>
+            <button type="button" class="btn btn-primary" id="btn-takeover">Take over</button>
+          </div>
+        </header>
+
+        <div class="quick-actions" role="toolbar" aria-label="Write-back actions">
+          <span class="subtle">Write to TMS:</span>
+          <button type="button" class="btn btn-sm" data-action="reattempt">Schedule re-attempt</button>
+          <button type="button" class="btn btn-sm" data-action="address">Update address</button>
+          <button type="button" class="btn btn-sm" data-action="payment_mode">Switch to prepaid</button>
+          <button type="button" class="btn btn-sm btn-danger-ghost" data-action="rto">Confirm RTO</button>
+        </div>
+
+        <ol class="messages" id="messages" role="log" aria-live="polite" aria-label="Messages"></ol>
+
+        <form class="composer" id="composer">
+          <label class="visually-hidden" for="composer-text">Message to customer</label>
+          <textarea id="composer-text" rows="1" maxlength="2000" placeholder="Take over to reply to the customer" disabled></textarea>
+          <button type="submit" class="btn btn-primary" id="composer-send" disabled>Send</button>
+        </form>
+      </div>
+    </section>
+
+    <!-- Right: shipment -->
+    <aside class="pane ship-pane" id="ship-pane" aria-label="Shipment">
+      <div class="empty-state" id="ship-empty"><p class="subtle">Shipment details appear here.</p></div>
+      <div id="ship" hidden>
+        <section class="card">
+          <h3>NDR</h3>
+          <dl class="facts" id="ndr-facts"></dl>
+        </section>
+        <section class="card">
+          <div class="card-head">
+            <h3>Live TMS</h3>
+            <button type="button" class="btn btn-sm" id="btn-refresh-tms">Refresh</button>
+          </div>
+          <div id="tms-body"></div>
+        </section>
+        <section class="card">
+          <h3>Write-back ledger</h3>
+          <div id="wb-body"></div>
+        </section>
+        <section class="card">
+          <h3>Our timeline</h3>
+          <ol class="timeline" id="timeline"></ol>
+        </section>
+      </div>
+    </aside>
+  </main>
+
+  <!-- Generic action / confirm dialog -->
+  <dialog id="dialog" aria-labelledby="dialog-title">
+    <form method="dialog" id="dialog-form" novalidate>
+      <h2 id="dialog-title"></h2>
+      <div id="dialog-body"></div>
+      <p class="dialog-error" id="dialog-error" role="alert"></p>
+      <div class="dialog-actions">
+        <button type="button" class="btn" id="dialog-cancel">Cancel</button>
+        <button type="submit" class="btn btn-primary" id="dialog-ok">Confirm</button>
+      </div>
+    </form>
+  </dialog>
+
+  <div class="toasts" id="toasts" aria-live="assertive"></div>
+</body>
+</html>
