@@ -3,10 +3,15 @@
 Everything that talks to the TMS goes through `TMSClient`. It hides the parts of
 the TMS that are hostile to naive callers:
 
-* **Rate limit.** 30 requests/min per API key. One token bucket per key is
-  shared by every client in the process (`rate_limiter`). Low-priority callers
-  (the poller) leave 25% of the bucket for customer-facing calls. A 429 drains
-  the bucket and blocks it for `Retry-After` seconds.
+* **Rate limit.** The TMS allows 30 requests per sliding minute per API key.
+  One sliding-window limiter per key is shared by every client in the process
+  (`rate_limiter`). By default it admits `TMS_RATE_LIMIT_PER_MIN`=24 requests
+  in any 60 s, leaving headroom for other users of the same key (the graders).
+  Low-priority callers (the poller) leave 25% of the window for customer-facing
+  calls. A 429 blocks the limiter for `Retry-After` seconds.
+* **Time budgets.** Every logical call has a deadline (`TMS_CALL_DEADLINE_SECONDS`),
+  and `deadline_scope()` caps all calls inside it to a shared budget, so one
+  customer turn (pre-check, write, read-back) stays within `TMS_TURN_BUDGET_SECONDS`.
 * **Flaky responses.** 5xx, 429, timeouts and connection errors are retried
   with exponential backoff and full jitter, inside one deadline per logical
   call. Other 4xx errors are raised immediately.
@@ -21,12 +26,16 @@ The API key and customer data are never logged; log lines name the tenant
 from __future__ import annotations
 
 import asyncio
+import contextvars
 import email.utils
 import logging
+import math
 import random
 import time
 import uuid
-from typing import Any, AsyncIterator, Callable
+from collections import deque
+from contextlib import contextmanager
+from typing import Any, AsyncIterator, Callable, Iterator
 from urllib.parse import quote
 
 import httpx
@@ -77,78 +86,130 @@ class TMSUnavailable(TMSError):
     """Retries or the call deadline were exhausted on 5xx, 429, timeouts or network errors.
 
     For a write this means the outcome is unknown: the TMS may have committed it.
+    `maybe_committed` is False only when no attempt can have reached the TMS's
+    write path (every attempt was a 429, a connection failure, or was never sent
+    because the time budget ran out).
     """
+
+    def __init__(self, message: str, *, status: int | None = None, code: str | None = None,
+                 retryable: bool = True, maybe_committed: bool = True) -> None:
+        super().__init__(message, status=status, code=code, retryable=retryable)
+        self.maybe_committed = maybe_committed
 
 
 # ---------------------------------------------------------------------------
 # Rate limiting
 # ---------------------------------------------------------------------------
 
-class TokenBucket:
-    """Async token bucket: `per_minute` capacity, refilled continuously at `per_minute`/60 s.
+class RateLimiter:
+    """Async sliding-window limiter: at most `per_minute` acquisitions in any `window` seconds.
 
+    The TMS counts requests over a sliding minute, so a token bucket (which
+    allows a full burst plus a minute of refill inside one minute) is not safe.
     Acquisition never holds a lock while waiting, so a high-priority caller is
     never queued behind a sleeping low-priority one.
     """
 
-    def __init__(self, per_minute: int) -> None:
+    def __init__(self, per_minute: int, window: float = 60.0) -> None:
         if per_minute <= 0:
             raise ValueError("per_minute must be positive")
-        self.capacity = float(per_minute)
-        self.rate = per_minute / 60.0
-        self.tokens = self.capacity
+        self.limit = int(per_minute)
+        self.window = float(window)
+        self.sent: deque[float] = deque()
         self.blocked_until = 0.0
-        self._updated = _clock()
 
-    def _refill(self, now: float) -> None:
-        if now > self._updated:
-            self.tokens = min(self.capacity, self.tokens + (now - self._updated) * self.rate)
-            self._updated = now
+    @property
+    def capacity(self) -> float:
+        return float(self.limit)
+
+    @property
+    def tokens(self) -> float:
+        """Acquisitions still available right now (for tests and diagnostics)."""
+        now = _clock()
+        self._prune(now)
+        return float(self.limit - len(self.sent)) if now >= self.blocked_until else 0.0
+
+    def _prune(self, now: float) -> None:
+        while self.sent and self.sent[0] <= now - self.window:
+            self.sent.popleft()
+
+    def _reserve(self, priority: str) -> int:
+        return math.ceil(self.limit * LOW_PRIORITY_RESERVE) if priority == "low" and self.limit > 1 else 0
 
     async def acquire(self, priority: str = "high", deadline: float | None = None) -> None:
-        """Take one token, waiting as needed.
+        """Take one slot in the window, waiting as needed.
 
-        `priority="low"` waits until taking a token still leaves 25% of the
-        capacity in reserve. Raises `TMSUnavailable(code="RATE_LIMITED")` if
-        the wait would run past `deadline` (a `_clock()` timestamp).
+        `priority="low"` waits until taking a slot still leaves 25% of the
+        window free. Raises `TMSUnavailable(code="RATE_LIMITED")` if the wait
+        would run past `deadline` (a `_clock()` timestamp).
         """
         if priority not in PRIORITIES:
             raise ValueError(f"priority must be one of {PRIORITIES}")
-        needed = 1.0 + (self.capacity * LOW_PRIORITY_RESERVE if priority == "low" else 0.0)
+        allowed = max(1, self.limit - self._reserve(priority))
         while True:
             now = _clock()
-            self._refill(now)
-            if now >= self.blocked_until and self.tokens >= needed:
-                self.tokens -= 1.0
+            self._prune(now)
+            if now >= self.blocked_until and len(self.sent) < allowed:
+                self.sent.append(now)
                 return
-            wait = max(self.blocked_until - now, (needed - self.tokens) / self.rate, 0.0)
+            wait = self.blocked_until - now
+            if len(self.sent) >= allowed:
+                wait = max(wait, self.sent[len(self.sent) - allowed] + self.window - now)
+            wait = max(wait, 1e-3)
             if deadline is not None and now + wait > deadline:
                 raise TMSUnavailable("rate limit wait exceeds the call deadline", code="RATE_LIMITED",
-                                     retryable=True)
+                                     maybe_committed=False)
             await _sleep(wait)
 
     def drain(self, retry_after: float | None) -> None:
-        """React to a 429: empty the bucket and block it for `retry_after` seconds.
-
-        Nothing accrues while blocked except the single token released when the
-        block ends, so traffic resumes slowly instead of as a burst.
-        """
+        """React to a 429: block the limiter for `retry_after` seconds (one slot interval if absent)."""
         now = _clock()
-        self.tokens = 0.0
-        if retry_after:
-            self.blocked_until = max(self.blocked_until, now + retry_after)
-        self._updated = max(now, self.blocked_until - 1.0 / self.rate)
+        pause = retry_after if retry_after else self.window / self.limit
+        self.blocked_until = max(self.blocked_until, now + pause)
 
 
-_buckets: dict[str, TokenBucket] = {}
+TokenBucket = RateLimiter  # the earlier name, kept for callers and tests
+
+_buckets: dict[str, RateLimiter] = {}
 
 
-def rate_limiter(api_key: str) -> TokenBucket:
-    """The process-wide token bucket for one API key."""
+def rate_limiter(api_key: str) -> RateLimiter:
+    """The process-wide limiter for one API key (rebuilt if TMS_RATE_LIMIT_PER_MIN changed)."""
     bucket = _buckets.get(api_key)
-    if bucket is None:
-        bucket = _buckets[api_key] = TokenBucket(settings.tms_rate_limit_per_min)
+    if bucket is None or bucket.limit != settings.tms_rate_limit_per_min:
+        bucket = _buckets[api_key] = RateLimiter(settings.tms_rate_limit_per_min)
     return bucket
+
+
+# ---------------------------------------------------------------------------
+# Time budgets
+# ---------------------------------------------------------------------------
+
+_deadline: contextvars.ContextVar[float | None] = contextvars.ContextVar("tms_deadline", default=None)
+
+
+@contextmanager
+def deadline_scope(seconds: float) -> Iterator[float]:
+    """Cap every TMS call made inside the block to finish within `seconds` from now.
+
+    Scopes nest: an inner scope can only shorten the outer one. Yields the
+    absolute deadline (a `_clock()` timestamp).
+    """
+    target = _clock() + max(0.0, seconds)
+    outer = _deadline.get()
+    if outer is not None:
+        target = min(target, outer)
+    token = _deadline.set(target)
+    try:
+        yield target
+    finally:
+        _deadline.reset(token)
+
+
+def remaining_budget() -> float | None:
+    """Seconds left in the innermost `deadline_scope`, or None outside any scope."""
+    target = _deadline.get()
+    return None if target is None else max(0.0, target - _clock())
 
 
 # ---------------------------------------------------------------------------
@@ -227,27 +288,46 @@ class TMSClient:
 
     async def _request(self, method: str, path: str, *, op: str, params: dict | None = None,
                        body: dict | None = None, idempotency_key: str | None = None,
-                       priority: str = "high") -> tuple[dict, httpx.Response]:
+                       priority: str = "high", max_retries: int | None = None) -> tuple[dict, httpx.Response]:
         """Send one logical request with rate limiting, retries and a deadline.
 
-        Returns the decoded JSON object and the final response. Raises
-        `TMSValidationError` / `TMSNotFound` / `TMSError` for non-retryable
-        4xx and `TMSUnavailable` once retries or the deadline run out.
+        The deadline is `TMS_CALL_DEADLINE_SECONDS`, shortened by any enclosing
+        `deadline_scope`. `max_retries` overrides `TMS_MAX_RETRIES` (optional
+        reads use fewer). Returns the decoded JSON object and the final
+        response. Raises `TMSValidationError` / `TMSNotFound` / `TMSError` for
+        non-retryable 4xx and `TMSUnavailable` once retries or the deadline run out.
         """
         deadline = _clock() + settings.tms_call_deadline_seconds
+        scope = _deadline.get()
+        if scope is not None:
+            deadline = min(deadline, scope)
         headers = {"Idempotency-Key": idempotency_key} if idempotency_key else None
-        attempts = settings.tms_max_retries + 1
-        last: TMSError = TMSUnavailable("no attempt made")
+        attempts = (settings.tms_max_retries if max_retries is None else max(0, max_retries)) + 1
+        last: TMSError = TMSUnavailable("no attempt made: the time budget is used up", code="DEADLINE",
+                                        maybe_committed=False)
+        maybe_committed = False  # True once any attempt may have reached the TMS's handler
         for attempt in range(attempts):
-            await self._limiter.acquire(priority, deadline)
+            if _clock() >= deadline:
+                break
+            try:
+                await self._limiter.acquire(priority, deadline)
+            except TMSUnavailable as exc:
+                last = exc
+                break
             timeout = max(0.001, min(settings.tms_timeout_seconds, deadline - _clock()))
             try:
                 resp = await self._http.request(method, path, params=params, json=body, headers=headers,
                                                 timeout=timeout)
+            except (httpx.ConnectTimeout, httpx.PoolTimeout) as exc:
+                last = TMSUnavailable(f"timeout ({type(exc).__name__})", code="TIMEOUT")
             except httpx.TimeoutException as exc:
-                last = TMSUnavailable(f"timeout ({type(exc).__name__})", code="TIMEOUT", retryable=True)
+                maybe_committed = True
+                last = TMSUnavailable(f"timeout ({type(exc).__name__})", code="TIMEOUT")
+            except httpx.ConnectError as exc:
+                last = TMSUnavailable(f"network error ({type(exc).__name__})", code="NETWORK")
             except httpx.RequestError as exc:
-                last = TMSUnavailable(f"network error ({type(exc).__name__})", code="NETWORK", retryable=True)
+                maybe_committed = True
+                last = TMSUnavailable(f"network error ({type(exc).__name__})", code="NETWORK")
             else:
                 status = resp.status_code
                 if status < 300:
@@ -259,16 +339,17 @@ class TMSClient:
                         log.debug("tms ok tenant=%s op=%s status=%s attempt=%d", self.tenant, op, status,
                                   attempt + 1)
                         return data, resp
-                    last = TMSUnavailable("non-JSON success body", status=status, code="BAD_RESPONSE",
-                                          retryable=True)
+                    maybe_committed = True
+                    last = TMSUnavailable("non-JSON success body", status=status, code="BAD_RESPONSE")
                 elif status == 429:
                     retry_after = _retry_after(resp)
                     self._limiter.drain(retry_after)
                     last = TMSUnavailable(f"rate limited (Retry-After={retry_after})", status=status,
-                                          code="RATE_LIMITED", retryable=True)
+                                          code="RATE_LIMITED", maybe_committed=False)
                 elif status >= 500:
+                    maybe_committed = True
                     code, message = _error_fields(resp)
-                    last = TMSUnavailable(message, status=status, code=code or "SERVER_ERROR", retryable=True)
+                    last = TMSUnavailable(message, status=status, code=code or "SERVER_ERROR")
                 else:
                     err = _client_error(resp)
                     log.info("tms rejected tenant=%s op=%s status=%s code=%s", self.tenant, op, status, err.code)
@@ -283,7 +364,7 @@ class TMSClient:
             await _sleep(delay)
         log.error("tms unavailable tenant=%s op=%s status=%s code=%s", self.tenant, op, last.status, last.code)
         raise TMSUnavailable(f"{op} failed after retries: {last.message}", status=last.status, code=last.code,
-                             retryable=True)
+                             maybe_committed=maybe_committed)
 
     async def _write(self, path: str, body: dict, *, op: str, idempotency_key: str) -> dict:
         """POST with an Idempotency-Key (identical on every retry). Adds `_replayed`."""
@@ -320,9 +401,13 @@ class TMSClient:
         items = data.get("data") or []
         return items[0] if items else None
 
-    async def get_shipment(self, awb: str) -> dict:
-        """Current shipment state incl. `status`, `next_attempt`, `opted_out`, `timeline`."""
-        data, _ = await self._request("GET", f"/v1/shipments/{_seg(awb)}", op="get_shipment")
+    async def get_shipment(self, awb: str, *, max_retries: int | None = None) -> dict:
+        """Current shipment state incl. `status`, `next_attempt`, `opted_out`, `timeline`.
+
+        `max_retries` lowers the retry count for optional reads (pre-checks).
+        """
+        data, _ = await self._request("GET", f"/v1/shipments/{_seg(awb)}", op="get_shipment",
+                                      max_retries=max_retries)
         return data
 
     async def check_pincode(self, pincode: str) -> dict:

@@ -4,8 +4,11 @@ Used only when the rules return ``unknown`` or miss a field the engine was
 expecting. The model extracts structure; it never writes customer-facing text.
 
 Privacy: the customer text goes through ``pii.mask`` before the call (phones,
-pincodes, house numbers, names → placeholders). The model is told to copy the
-placeholders verbatim, and they are restored locally with ``pii.unmask``.
+pincodes, house numbers, names, address text → placeholders). The model is told
+to copy the placeholders verbatim, and they are restored locally with
+``pii.unmask``. While the bot is collecting an address the LLM is not called at
+all: the rules extract line1 / landmark / pincode, and an address is exactly
+what must never reach a third-party AI log.
 Failures of any kind return None, which the engine treats as ``unknown``.
 """
 from __future__ import annotations
@@ -52,6 +55,8 @@ Choose exactly one intent:
 - abuse: insults or abusive language.
 - off_topic: unrelated to the delivery (sports, weather, product recommendations...).
 - opt_out: asks only to stop receiving messages.
+- already_paid: says they already paid for this order (we cannot verify it; the desk checks).
+- greeting: only a greeting, or asks who we are / whether this is a scam.
 - unknown: none of the above, or you cannot tell.
 
 Fields (use null when not stated):
@@ -65,9 +70,10 @@ Fields (use null when not stated):
 - confidence: 0 to 1, how sure you are of the intent and fields.
 
 Personal data has been replaced with placeholders such as <NUM_1>, <PIN_1>, <PHONE_1>, \
-<NAME_1>, <EMAIL_1>. Copy placeholders verbatim into fields where they belong (for example \
-line1 "Flat <NUM_1>, Shanti Apartments", pincode "<PIN_1>"). Never invent digits and never \
-guess what a placeholder stands for.
+<NAME_1>, <EMAIL_1>, and <ADDR_1> for address text (building, street, area or landmark names). \
+Copy placeholders verbatim into fields where they belong (for example line1 \
+"<ADDR_1> <NUM_1>, <ADDR_2>", landmark "<ADDR_3>" from "near <ADDR_3>", pincode "<PIN_1>"). \
+Never invent digits and never guess what a placeholder stands for.
 """
 
 OUTPUT_SCHEMA: dict[str, Any] = {
@@ -172,9 +178,21 @@ def _to_parsed(data: dict[str, Any], mapping: dict[str, str], language: str) -> 
     )
 
 
+# While the bot waits for any of these, the message is (part of) an address: never sent to the LLM.
+ADDRESS_EXPECTING = frozenset({"address", "line1", "landmark", "pincode"})
+
+
+def collecting_address(ctx: ParseContext) -> bool:
+    """True when the customer is in the middle of giving an address."""
+    return ctx.pending_intent == "address_update" or (ctx.expecting or "") in ADDRESS_EXPECTING
+
+
 async def llm_parse(text: str, ctx: ParseContext, *, conversation_id: str | None = None) -> Parsed | None:
-    """Parse ``text`` with Claude. Returns None if the LLM is disabled, refuses or anything fails."""
-    if not settings.llm_enabled:
+    """Parse ``text`` with Claude. Returns None if the LLM is disabled, refuses or anything fails.
+
+    Address-collecting turns are never sent (see the module docstring).
+    """
+    if not settings.llm_enabled or collecting_address(ctx):
         return None
     try:
         masked, mapping = pii.mask(text, _customer_names(conversation_id))

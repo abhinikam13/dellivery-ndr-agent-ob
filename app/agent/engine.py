@@ -39,12 +39,13 @@ from typing import Any
 
 from app import db, writeback
 from app.agent import dates, templates
+from app.agent.guard import PromiseBlocked, find_promise
 from app.agent.language import detect_language
 from app.agent.llm import llm_parse
 from app.agent.nlu import ParseContext, Parsed, parse
 from app.brands import BrandConfig, get_brand_config
 from app.config import settings
-from app.tms.client import TMSError, get_client
+from app.tms.client import TMSError, deadline_scope, get_client
 from app.writeback import WritebackResult
 
 log = logging.getLogger("app.agent.engine")
@@ -68,7 +69,7 @@ _PENDING_OF_INTENT = {
 _BUSINESS_INTENTS = frozenset({*_PENDING_OF_INTENT, "want_delivery"})
 # Intents that never need the LLM to look for missing fields.
 _NO_FIELD_INTENTS = frozenset({"opt_out", "abuse", "discount_request", "human_request", "off_topic",
-                               "affirm", "deny"})
+                               "affirm", "deny", "already_paid", "greeting"})
 # `ParseContext.expecting` value -> the Parsed attributes that would answer it.
 _EXPECTED_ATTRS = {
     "date": ("day_offset", "weekday"),
@@ -88,11 +89,16 @@ _OUTCOME_OF_ACTION = {"reattempt": "reattempt", "address": "address_update", "pa
                       "rto": "rto", "opt_out": "opt_out"}
 _ACTION_ALIASES = {"address_update": "address", "prepaid": "payment_mode"}
 
+# Template fields that echo the customer's own words (read-backs); see `_send_bot`.
+_ECHOED_FIELDS = ("line1", "landmark", "name", "brand")
+
 MAX_UNKNOWN = 3              # consecutive messages we fail to understand before handing to ops
 LOW_CONFIDENCE = 0.6         # below this the rules' parse is double-checked by the LLM
 REATTEMPT_NOTE = "Customer confirmed via chat"
 
 _PINCODE_RE = re.compile(r"[1-9][0-9]{5}")
+# A house/flat/door number: any digit (the parser turns Devanagari and Tamil digits into ASCII).
+_HOUSE_NUMBER_RE = re.compile(r"\d")
 # "I never ordered this" / "maine order hi nahi kiya" / "मैंने ऑर्डर नहीं किया" / "ஆர்டர் செய்யவில்லை"
 _NOT_ORDERED_RE = re.compile(
     r"(?:never|didn[’']?t|did not|not)\s+order|order\s+(?:hi\s+)?nahi|ऑर्डर\s*(?:ही\s*)?नहीं|ஆர்டர்\s*செய்யவில்லை",
@@ -100,20 +106,6 @@ _NOT_ORDERED_RE = re.compile(
 )
 # The customer says the cash was not ready ("cash nahi hai", "पैसे नहीं हैं", "பணம் இல்லை").
 _CASH_RE = re.compile(r"\bcash\b|\bpaise\b|\bpaisa\b|नकद|पैसे|कैश|பணம்|காசு", re.IGNORECASE)
-
-# Promise lexicon for `guard_outbound`, and the negations that make a mention safe
-# ("I can't offer discounts" is fine, "Here is a discount" is not).
-_PROMISE_RE = re.compile(
-    r"refund|discount|cash\s?back|free\s+(?:delivery|shipping)|\d+\s*%|%\s*off"
-    r"|रिफंड|रिफ़ंड|छूट|डिस्काउंट|कैशबैक|मुफ़्त डिलीवरी|मुफ्त डिलीवरी|\bchhoot\b|\bchhut\b"
-    r"|தள்ளுபடி|ரீஃபண்ட்|பணத்தைத் திரும்ப|கேஷ்பேக்|இலவச டெலிவரி",
-    re.IGNORECASE,
-)
-_NEGATION_RE = re.compile(
-    r"\b(?:cannot|can[’']?t|can not|unable|not able|won[’']?t|not possible|nahi|nahin)\b|नहीं|முடியாது|இயலாது",
-    re.IGNORECASE,
-)
-
 
 class ConversationNotFound(LookupError):
     """No conversation with this id."""
@@ -123,20 +115,26 @@ class ConversationOptedOut(ValueError):
     """The customer opted out; nothing may be sent to them."""
 
 
+# Most customer messages a bot turn may spend waiting on the TMS before replying is decided by
+# settings.tms_turn_budget_seconds; background retries of an unconfirmed write stop after this many.
+MAX_PENDING_WRITE_RETRIES = 5
+
+
 # ---------------------------------------------------------------------------
 # Safety
 # ---------------------------------------------------------------------------
 
 def guard_outbound(text: str) -> str:
-    """Return `text` unchanged, or raise ValueError if it makes a promise.
+    """Return `text` unchanged, or raise `PromiseBlocked` (a ValueError) if it makes a promise.
 
-    A message is blocked when it mentions a refund / discount / cashback / free
-    delivery / "% off" (in any of our languages) without also carrying a
-    negation ("can't", "नहीं", "முடியாது", ...). The `no_promise` template has to
-    name what it refuses, so a bare lexicon match is not enough on its own.
+    Covers refunds, discounts, cashback, compensation, waivers, guarantees,
+    free delivery/gifts, "% off" and money-back wording in all four languages.
+    A mention only passes when a negation belongs to it ("I can't offer
+    discounts, refunds or free delivery", "छूट नहीं दे सकते"); see `app.agent.guard`.
     """
-    if _PROMISE_RE.search(text) and not _NEGATION_RE.search(text):
-        raise ValueError("outbound bot text contains a promise (refund/discount/free delivery)")
+    term = find_promise(text)
+    if term is not None:
+        raise PromiseBlocked(term)
     return text
 
 
@@ -191,6 +189,16 @@ def _suppressed(conv: dict, ndr: dict | None = None) -> bool:
     return db.is_opted_out((ndr if ndr is not None else _ndr_of(conv)).get("phone"), conv["tenant"])
 
 
+def is_suppressed(conv: dict) -> bool:
+    """Public form of the suppression check: the customer opted out (on this or any shipment)."""
+    return _suppressed(conv)
+
+
+def conversation_lock(conversation_id: str) -> asyncio.Lock:
+    """The lock serialising every change to one conversation (chat turns, ops actions, voice callbacks)."""
+    return _lock(conversation_id)
+
+
 def _require(conversation_id: str) -> dict:
     conv = db.get_conversation(conversation_id)
     if conv is None:
@@ -199,7 +207,7 @@ def _require(conversation_id: str) -> dict:
 
 
 def _timeline(conv: dict, type_: str, detail: dict | None = None, actor: str = "bot") -> None:
-    db.add_timeline(conv["awb"], type_, detail, conversation_id=conv["id"], actor=actor)
+    db.add_timeline(conv["awb"], type_, detail, conversation_id=conv["id"], actor=actor, tenant=conv["tenant"])
 
 
 def _send_bot(conv: dict, key: str, lang: str, policy: BrandConfig, /, **kw: Any) -> dict | None:
@@ -209,8 +217,15 @@ def _send_bot(conv: dict, key: str, lang: str, policy: BrandConfig, /, **kw: Any
     Returns the message row, or None if the guard blocked it (recorded for ops).
     """
     text = templates.render(key, lang, tone=policy.tone, **kw)
+    # Values the customer gave us are read back verbatim and are place names, not promises
+    # ("near Discount Bazaar"): the guard checks the template wording around them.
+    checked = text
+    for field in _ECHOED_FIELDS:
+        value = kw.get(field)
+        if isinstance(value, str) and value.strip():
+            checked = checked.replace(value, " ")
     try:
-        guard_outbound(text)
+        guard_outbound(checked)
     except ValueError:
         log.error("blocked outbound bot message conversation=%s template=%s: promise lexicon", conv["id"], key)
         _timeline(conv, "OUTBOUND_BLOCKED", {"template": key, "language": lang})
@@ -422,7 +437,9 @@ async def handle_customer_message(conversation_id: str, text: str) -> list[dict]
     """Store a customer message, decide, write back if confirmed, return the new bot messages.
 
     Returns ``[]`` when the bot must stay silent: opted-out conversations, human
-    mode, and closed conversations that receive nothing actionable. Raises
+    mode (except for an opt-out, which is honoured in every mode), superseded
+    conversations, and closed conversations that receive nothing actionable.
+    All TMS work in the turn shares `settings.tms_turn_budget_seconds`. Raises
     `ConversationNotFound` for an unknown id.
     """
     _require(conversation_id)
@@ -432,14 +449,23 @@ async def handle_customer_message(conversation_id: str, text: str) -> list[dict]
         db.add_message(conversation_id, "customer", text)
         _timeline(conv, "MESSAGE_RECEIVED", {"chars": len(text)}, actor="customer")
         ndr = _ndr_of(conv)
-        if _suppressed(conv, ndr) or conv["mode"] == "human":
+        if _suppressed(conv, ndr):
+            await _retry_opt_out(conv)  # STOP must reach the TMS even if it was down the first time
             return []
 
         brand = get_brand_config(conv["brand"])
         detected = detect_language(text, conv["language"] or "en")
         turn = _Turn(conv, text, _reply_language(detected, brand), brand, ndr)
         turn.changes["language"] = detected
-        await _respond(turn)
+        with deadline_scope(settings.tms_turn_budget_seconds):
+            if conv["mode"] == "human":
+                # A person owns the chat and the bot stays silent, except for STOP: opting out works in
+                # every mode (one acknowledgement, TMS opt-out, and the desk can no longer message).
+                if _is_opt_out(text, turn):
+                    await _opt_out(turn)
+                    turn.flush()
+                return turn.sent
+            await _respond(turn)
         turn.flush()
         return turn.sent
 
@@ -456,6 +482,9 @@ async def scheduler_tick(now: datetime | None = None) -> dict:
     """
     now = now or db.now_utc()
     counts = {"reminders": 0, "handoffs": 0}
+    retried = await _retry_unconfirmed_writes()
+    if retried:
+        counts["writes_retried"] = retried
     candidates = db.query("SELECT id FROM conversations WHERE status='active' AND mode='bot'")
     for row in candidates:
         async with _lock(row["id"]):
@@ -520,14 +549,23 @@ async def release(conversation_id: str, agent: str) -> dict:
 
 
 async def agent_send(conversation_id: str, agent: str, text: str) -> dict:
-    """Store a message typed by a desk agent (a human: no template, no guard). Returns the message row.
+    """Store a message typed by a desk agent. Returns the message row.
 
-    Raises `ConversationOptedOut` if the customer opted out.
+    The agent must have taken the conversation over (otherwise the bot and the
+    agent would answer at once), the customer must not have opted out, and the
+    text goes through the same promise guard as bot messages. Raises
+    `ConversationOptedOut`, `PromiseBlocked` or ValueError (not taken over).
     """
     async with _lock(conversation_id):
         conv = _require(conversation_id)
         if _suppressed(conv):
-            raise ConversationOptedOut(conversation_id)
+            raise ConversationOptedOut(f"the customer opted out of messages ({conversation_id})")
+        if conv["mode"] != "human":
+            raise ValueError("take the conversation over before messaging the customer")
+        term = find_promise(text)
+        if term is not None:
+            _timeline(conv, "AGENT_MESSAGE_BLOCKED", {"reason": "promise", "term": term}, actor=f"agent:{agent}")
+            raise PromiseBlocked(term)
         msg = db.add_message(conversation_id, "agent", text, meta={"agent": agent})
         _timeline(conv, "MESSAGE_SENT", {"sender": "agent", "message_id": msg["id"]}, actor=f"agent:{agent}")
         return msg
@@ -560,10 +598,14 @@ async def ops_action(conversation_id: str, agent: str, action: str, payload: dic
         detail = dict(payload, by=actor)
         if action == "payment_mode":
             detail["payment_link"] = (result.response or {}).get("payment_link")
-        status = "opted_out" if action == "opt_out" else "resolved"
+        opted_out = action == "opt_out" or _suppressed(conv, ndr)
+        status = "opted_out" if opted_out else "resolved"
         if action == "opt_out":
             db.add_optout(ndr.get("phone"), conv["awb"], conv["tenant"])
-        db.update_conversation(conversation_id, status=status, state=CLOSED if action == "opt_out" else DONE,
+        if opted_out and action != "opt_out":
+            # The shipment changed, but the customer still must never hear from us again.
+            detail["customer_opted_out"] = True
+        db.update_conversation(conversation_id, status=status, state=CLOSED if opted_out else DONE,
                                outcome=outcome, outcome_detail=detail, resolved_at=db.now_iso())
         _timeline(conv, "CONVERSATION_CLOSED", {"status": status, "outcome": outcome}, actor=actor)
         return result
@@ -674,6 +716,8 @@ async def _respond(turn: _Turn) -> None:
     if intent == "opt_out":
         await _opt_out(turn)
         return
+    if conv["status"] == "closed" and conv["outcome"] == "superseded":
+        return  # a newer conversation owns this shipment: this one never speaks or writes again
     if conv["status"] == "closed":
         if not _is_actionable(parsed):
             return  # closed politely; don't argue, don't reply
@@ -687,13 +731,27 @@ async def _respond(turn: _Turn) -> None:
     if intent == "discount_request":
         turn.bump("discount_requests")
         turn.say("no_promise")
-        return
+        if not _field_names(parsed):
+            return
+        # "10% off, and deliver day after tomorrow afternoon": refuse the discount, then work on the
+        # request itself (a read-back; nothing is written before an explicit yes).
+        parsed = replace(parsed, intent="want_delivery")
+        intent = parsed.intent
     if intent == "human_request":
         _hand_to_human(turn, "customer_request")
         return
     if intent == "off_topic":
         turn.bump("redirects")
         turn.say("redirect")
+        return
+    if intent == "already_paid":
+        _payment_claim(turn)
+        return
+    if intent == "greeting":
+        # "hi" / "who is this?": say who we are, then repeat what we were waiting for.
+        turn.say("who_we_are", brand=turn.brand.display_name)
+        if slots.get("intent") and conv["state"] in (COLLECTING, CONFIRMING):
+            await _advance(turn, slots["intent"], parsed)
         return
 
     if turn.status == "resolved" and conv["state"] == DONE:
@@ -704,7 +762,8 @@ async def _respond(turn: _Turn) -> None:
 
     pending = slots.get("intent")
     if conv["state"] == CONFIRMING and pending and not _has_new_fields(turn, parsed):
-        if intent == "affirm":
+        # A plain yes, or a yes that restates exactly what was read back ("Yes, tomorrow evening is perfect").
+        if intent == "affirm" or (parsed.affirmed and _PENDING_OF_INTENT.get(intent) == pending):
             await _execute(turn)
             return
         if intent == "deny":
@@ -736,6 +795,75 @@ def _hand_to_human(turn: _Turn, reason: str) -> None:
     turn.event("HANDED_TO_OPS", {"reason": reason})
 
 
+def _is_opt_out(text: str, turn: _Turn) -> bool:
+    """Rules-only STOP detection (used while a person owns the chat; no LLM involved)."""
+    ctx = ParseContext(reason_code=turn.reason_code, state=turn.conv["state"],
+                       pending_intent=(turn.conv["slots"] or {}).get("intent"),
+                       expecting=(turn.conv["slots"] or {}).get("expecting"), language_hint=turn.lang)
+    return parse(text, ctx).intent == "opt_out"
+
+
+async def _retry_opt_out(conv: dict) -> bool:
+    """Re-send an opt-out the TMS never confirmed (same key). Returns True if it is now written."""
+    api_key = db.api_key_for_tenant(conv["tenant"]) or ""
+    if not api_key:
+        return False
+    try:
+        with deadline_scope(settings.tms_turn_budget_seconds):
+            result = await writeback.retry_unknown(conversation_id=conv["id"], awb=conv["awb"], api_key=api_key,
+                                                   action="opt_out")
+    except Exception:  # noqa: BLE001 - a retry must never break the caller
+        log.exception("opt-out retry raised conversation=%s", conv["id"])
+        return False
+    if result is not None and result.ok:
+        detail = dict(conv.get("outcome_detail") or {}, tms_written=True)
+        db.update_conversation(conv["id"], outcome_detail=detail)
+        return True
+    return False
+
+
+async def _retry_unconfirmed_writes() -> int:
+    """Background retries: opt-outs the TMS never confirmed, and confirmed outcomes left unknown.
+
+    A pending outcome is retried through `_execute` (same payload, same key), so
+    it either lands and the customer gets the usual confirmation, or stays queued
+    for ops. Returns the number of conversations retried.
+    """
+    retried = 0
+    rows = db.query("SELECT DISTINCT conversation_id AS id FROM writebacks WHERE action='opt_out' "
+                    "AND status IN ('unknown','failed','pending') AND attempts BETWEEN 1 AND 9 "
+                    "AND conversation_id IS NOT NULL")
+    for row in rows:
+        conv = db.get_conversation(row["id"])
+        if conv is not None:
+            retried += 1
+            async with _lock(conv["id"]):
+                await _retry_opt_out(conv)
+    pending = db.query("SELECT id FROM conversations WHERE status='needs_ops' AND mode='bot' AND state=? "
+                       "AND json_extract(slots_json, '$.write_pending') = 1", (CONFIRMING,))
+    for row in pending:
+        async with _lock(row["id"]):
+            conv = db.get_conversation(row["id"])
+            if (conv is None or conv["status"] != "needs_ops" or conv["mode"] != "bot"
+                    or not (conv["slots"] or {}).get("write_pending") or not (conv["slots"] or {}).get("intent")):
+                continue
+            ndr = _ndr_of(conv)
+            if _suppressed(conv, ndr):
+                continue
+            brand = get_brand_config(conv["brand"])
+            turn = _Turn(conv, "", _reply_language(conv["language"], brand), brand, ndr)
+            if turn.bump("write_retries") > MAX_PENDING_WRITE_RETRIES:
+                turn.slots["write_pending"] = False
+                turn.event("HANDED_TO_OPS", {"reason": "write_unconfirmed", "intent": turn.slots.get("intent")})
+                turn.flush()
+                continue
+            retried += 1
+            with deadline_scope(settings.tms_turn_budget_seconds):
+                await _execute(turn, background=True)
+            turn.flush()
+    return retried
+
+
 async def _opt_out(turn: _Turn) -> None:
     """STOP: write the opt-out, confirm exactly once, then silence forever.
 
@@ -745,6 +873,7 @@ async def _opt_out(turn: _Turn) -> None:
     """
     result = await _perform(turn.conv, turn.api_key, "opt_out", {}, "bot")
     if not result.ok:
+        # The scheduler and any later message retry it with the same key until the TMS has it.
         log.warning("opt-out write-back did not land conversation=%s code=%s", turn.conv["id"], result.error_code)
     turn.say("opt_out_ack")
     db.add_optout(turn.ndr.get("phone"), turn.conv["awb"], turn.conv["tenant"])
@@ -842,6 +971,21 @@ async def _without_target(turn: _Turn, parsed: Parsed) -> None:
         await _advance(turn, pending, parsed)
 
 
+def _payment_claim(turn: _Turn) -> None:
+    """"I already paid": we can't see that payment, so the desk checks it.
+
+    Nothing is written: switching to prepaid would send a second payment link. The bot keeps
+    answering (a new delivery day can still be booked), and the conversation joins the ops queue.
+    """
+    turn.say("already_paid", amount=turn.ndr.get("cod_amount"), ops_contact=turn.ops_contact)
+    if turn.slots.get("intent") == "prepaid":
+        turn.slots["intent"] = None
+        turn.set_state(COLLECTING)
+    if turn.status == "active":
+        turn.changes["status"] = "needs_ops"
+        turn.event("HANDED_TO_OPS", {"reason": "payment_claim"})
+
+
 def _offer_prepaid(turn: _Turn) -> None:
     """Cash was not ready: offer to switch to online payment (a yes/no read-back)."""
     if "prepaid" not in turn.brand.allowed_actions:
@@ -868,7 +1012,7 @@ async def _collect(turn: _Turn, target: str, parsed: Parsed) -> None:
             _advance_reattempt(turn, parsed)
         return
     if turn.outcome == "rto" and turn.status == "resolved" and target != "rto":
-        turn.say("already_done", summary=turn.summary())  # never book anything after a return
+        turn.say("already_rto", ops_contact=turn.ops_contact)  # never book anything after a return
         return
     turn.slots["intent"] = target
     await _advance(turn, target, parsed)
@@ -889,6 +1033,10 @@ async def _advance(turn: _Turn, target: str, parsed: Parsed) -> None:
 
 
 def _request_confirmation(turn: _Turn, key: str, kw: dict[str, Any], detail: dict | None = None) -> None:
+    # A new read-back replaces any unconfirmed earlier write: background retries only ever re-send
+    # what the customer said yes to, never values they have changed since.
+    turn.slots.pop("write_pending", None)
+    turn.slots.pop("write_retries", None)
     turn.say(key, **kw)
     turn.set_state(CONFIRMING, "confirmation")
     turn.event("CONFIRMATION_REQUESTED", {"intent": turn.slots.get("intent"), **(detail or kw)})
@@ -944,7 +1092,10 @@ async def _advance_address(turn: _Turn, parsed: Parsed) -> None:
     for field in ("line1", "landmark"):
         value = getattr(parsed, field)
         if value is not None and value.strip():
-            s[field] = value.strip()
+            value = value.strip()
+            if field == "line1" and turn.conv["state"] != CONFIRMING:
+                value = _merge_line1(s.get("line1"), value)
+            s[field] = value
     if parsed.pincode is not None:
         pin = _clean_pincode(parsed.pincode)
         if pin != s.get("pincode") and not await _pincode_ok(turn, pin):
@@ -953,6 +1104,8 @@ async def _advance_address(turn: _Turn, parsed: Parsed) -> None:
             return
         s["pincode"] = pin
     missing = [f for f in _ADDRESS_FIELDS if not s.get(f)]
+    if s.get("line1") and not _HOUSE_NUMBER_RE.search(s["line1"]):
+        missing.insert(0, "line1")  # "Green Park Extension" alone: the courier needs the house/flat number
     if len(missing) == len(_ADDRESS_FIELDS):
         turn.say("ask_address")
         turn.set_state(COLLECTING, "address")
@@ -963,6 +1116,24 @@ async def _advance_address(turn: _Turn, parsed: Parsed) -> None:
         _request_confirmation(turn, "confirm_address",
                               {"line1": s["line1"], "landmark": s["landmark"], "pincode": s["pincode"]},
                               {"pincode": s["pincode"]})
+
+
+def _merge_line1(old: str | None, new: str) -> str:
+    """Combine an address line sent in pieces ("Flat 12, Rose Apartments" then "Baner Road").
+
+    A line with a house number replaces an earlier one that also had a number (a fresh address);
+    otherwise the pieces are joined, house number first, unless one already contains the other.
+    """
+    if not old or old.lower() in new.lower():
+        return new
+    if new.lower() in old.lower():
+        return old
+    old_num, new_num = bool(_HOUSE_NUMBER_RE.search(old)), bool(_HOUSE_NUMBER_RE.search(new))
+    if new_num and not old_num:
+        return f"{new}, {old}"
+    if old_num and not new_num:
+        return f"{old}, {new}"
+    return new
 
 
 async def _pincode_ok(turn: _Turn, pin: str) -> bool:
@@ -1007,8 +1178,12 @@ def _write_request(turn: _Turn, intent: str) -> dict:
     return {"reason": s.get("rto_reason") or "customer_refused"}
 
 
-async def _execute(turn: _Turn) -> None:
-    """The customer said yes: write the pending intent back to the TMS and report the result."""
+async def _execute(turn: _Turn, *, background: bool = False) -> None:
+    """The customer said yes: write the pending intent back to the TMS and report the result.
+
+    `background` is a scheduler retry of an earlier unconfirmed write: success is
+    reported as usual, but another unconfirmed attempt sends nothing (no spam).
+    """
     s = turn.slots
     intent = s["intent"]
     if intent == "reattempt" and dates.check(date.fromisoformat(s["date"])) is not None:
@@ -1024,12 +1199,18 @@ async def _execute(turn: _Turn) -> None:
             detail["payment_link"] = (result.response or {}).get("payment_link")
         turn.changes.update(status="resolved", outcome=intent, outcome_detail=detail, resolved_at=db.now_iso())
         s["intent"] = None
+        s.pop("write_pending", None)
+        s.pop("write_retries", None)
         turn.set_state(DONE)
         turn.say(_DONE_TEMPLATE[intent], **_done_kwargs(intent, detail, turn.lang))
         turn.event("CONVERSATION_CLOSED", {"status": "resolved", "reason": intent})
     elif result.status == "rejected":
+        s.pop("write_pending", None)
         _on_rejected(turn, result)
+    elif result.retryable:
+        _on_write_unconfirmed(turn, quiet=background)
     else:
+        s.pop("write_pending", None)
         _on_write_failed(turn)
 
 
@@ -1059,9 +1240,24 @@ def _on_rejected(turn: _Turn, result: WritebackResult) -> None:
                             resolved_at=db.now_iso())
         s["intent"] = None
         turn.set_state(DONE)
-        turn.say("already_done", summary=turn.summary())
+        turn.say("already_rto", ops_contact=turn.ops_contact)
     else:
         _on_write_failed(turn)
+
+
+def _on_write_unconfirmed(turn: _Turn, *, quiet: bool = False) -> None:
+    """The TMS did not confirm the write in time (it may still land): say so truthfully, queue for ops.
+
+    The state stays CONFIRMING with `write_pending`, so the scheduler (or the
+    customer's next "yes") retries with the same idempotency key.
+    """
+    first = not turn.slots.get("write_pending")
+    turn.slots["write_pending"] = True
+    if not quiet:
+        turn.say("writeback_pending", ops_contact=turn.ops_contact)
+    turn.changes["status"] = "needs_ops"
+    if first:
+        turn.event("HANDED_TO_OPS", {"reason": "writeback_unconfirmed", "intent": turn.slots.get("intent")})
 
 
 def _on_write_failed(turn: _Turn) -> None:

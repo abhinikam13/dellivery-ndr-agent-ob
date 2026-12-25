@@ -133,6 +133,7 @@ class _Shipment:
             "next_attempt": dict(self.next_attempt) if self.next_attempt else None,
             "opted_out": self.opted_out,
             "timeline": [dict(e) for e in self.timeline],
+            "payment_link": self.payment_link,  # the live GET returns it too (checked against the sandbox)
         }
 
     def write_view(self) -> dict[str, Any]:

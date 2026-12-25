@@ -64,6 +64,18 @@ _ENGLISH_FUNCTION: frozenset[str] = frozenset(
     """.split()
 )
 
+# Tamil written in Roman script ("Tanglish"). There are no Roman-Tamil templates, so a Tanglish
+# message in a Tamil conversation keeps the Tamil-script replies instead of switching to English.
+_TANGLISH: frozenset[str] = frozenset(
+    """
+    naalai nalai naalaikku nalaikku naalaiku nalaiku naliku inniki inniku innaiku innaikku indru
+    vaanga vanga venda vendam vendaam venam sari seri saringa aama aamam aamanga illa illai illainga
+    saayangalam sayangalam saayandhiram maalai kaalai kaalaila madhiyam mathiyam anuppunga anuppatheenga
+    pannunga pannitten panren thiruppi thirupi kovil pakkathula pakkathil kitta theriyadhu theriyathu
+    enakku neenga ungalukku romba nandri manikku
+    """.split()
+)
+
 # A Latin message with fewer words than this and no Hindi cue is ambiguous.
 _MIN_WORDS_FOR_ENGLISH = 3
 
@@ -98,6 +110,8 @@ def detect_language(text: str, fallback: str = "en") -> str:
         return fallback
     if _is_hinglish(words):
         return "hinglish"
+    if fallback == "ta" and any(w in _TANGLISH for w in words):
+        return "ta"  # Tamil typed in Roman script, in a Tamil conversation: keep answering in Tamil
     if len(words) < _MIN_WORDS_FOR_ENGLISH:
         return fallback
     return "en"

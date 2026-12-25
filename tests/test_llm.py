@@ -13,8 +13,9 @@ from app.agent import llm
 from app.agent.nlu import ParseContext
 from app.config import settings
 
-CTX = ParseContext(reason_code="ADDRESS_ISSUE", state="COLLECTING", pending_intent="address_update",
-                   expecting="line1", language_hint="hinglish")
+# The customer volunteers an address before the bot asked for one: the LLM may be called, fully masked.
+CTX = ParseContext(reason_code="ADDRESS_ISSUE", state="GREETED", pending_intent=None,
+                   expecting=None, language_hint="hinglish")
 TEXT = "mera ghar Flat 302 Shanti Apts hai, Ravi Kumar, phone 9876543210, pin 411021"
 
 
@@ -66,9 +67,9 @@ async def test_masks_before_call_and_unmasks_fields(monkeypatch, conv_id):
 
     sent = json.dumps(fake.calls[0]["messages"], ensure_ascii=False)
     assert not re.search(r"\d{3,}", sent)              # no phone, pincode or flat digits
-    for secret in ("9876543210", "411021", "302", "Ravi", "Kumar"):
+    for secret in ("9876543210", "411021", "302", "Ravi", "Kumar", "Shanti", "ghar"):
         assert secret not in sent
-    assert "<PHONE_1>" in sent and "<PIN_1>" in sent and "<NAME_" in sent
+    assert "<PHONE_1>" in sent and "<PIN_1>" in sent and "<NAME_" in sent and "<ADDR_" in sent
 
     assert parsed is not None
     assert (parsed.intent, parsed.line1, parsed.pincode, parsed.source) == (
@@ -145,3 +146,15 @@ async def test_reattempt_without_conversation(monkeypatch):
     parsed = await llm.llm_parse("tmrow aftr offc hrs", CTX)
     assert parsed is not None
     assert (parsed.intent, parsed.day_offset, parsed.slot) == ("reattempt", 1, "evening")
+
+
+@pytest.mark.parametrize("pending, expecting", [("address_update", None), (None, "line1"), (None, "landmark"),
+                                                 ("reattempt", "pincode"), (None, "address")])
+async def test_address_collecting_turns_never_reach_the_llm(monkeypatch, conv_id, pending, expecting):
+    fake = FakeMessages(_reply())
+    _install(monkeypatch, fake)
+    ctx = ParseContext(reason_code="ADDRESS_ISSUE", state="COLLECTING", pending_intent=pending,
+                       expecting=expecting, language_hint="en")
+    assert await llm.llm_parse("Flat 302, Shanti Apartments, near SBI ATM, 411021", ctx,
+                               conversation_id=conv_id) is None
+    assert fake.calls == []

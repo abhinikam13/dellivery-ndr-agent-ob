@@ -220,7 +220,7 @@ async def test_going_back_to_an_earlier_slot_is_written_with_a_fresh_key(fake):
     assert result.ok and not result.replayed
     assert fake.shipments[AWB]["next_attempt"] == {"date": "2026-12-23", "slot": "evening"}
     keys = [p.headers["idempotency-key"] for p in fake.posts]
-    assert len(set(keys)) == 3 and keys[2] == f"{keys[0]}:r2"
+    assert len(set(keys)) == 3 and keys[2] == f"{keys[0]}:r1"  # the bare key is spent on the first change
 
     again = await reattempt(slot="evening")  # a duplicate "yes" is now a ledger replay
     assert again.ok and again.replayed and len(fake.posts) == 3
@@ -256,8 +256,9 @@ async def test_unknown_awb_is_rejected(fake):
 async def test_tms_down_fails_then_recovers_with_one_booking(fake):
     fake.writes_down = True
     failed = await reattempt()
-    assert not failed.ok and failed.status == "failed"
-    assert db.list_writebacks(awb=AWB)[0]["status"] == "failed"
+    # 503s may hide a committed write: the outcome is unknown (never "failed"), and the key stays reserved.
+    assert not failed.ok and failed.status == "unknown" and failed.retryable
+    assert db.list_writebacks(awb=AWB)[0]["status"] == "unknown"
     assert "WRITEBACK_FAILED" in local_events()
     assert len(fake.posts) == 2 * (settings.tms_max_retries + 1)  # first try + one retry after read-back
     fake.writes_down = False

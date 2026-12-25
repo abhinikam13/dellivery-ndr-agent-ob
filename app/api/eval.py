@@ -18,13 +18,17 @@ from fastapi import APIRouter
 from fastapi.responses import JSONResponse
 from pydantic import BaseModel, Field
 
-from app import db
+from app import db, writeback
 from app.agent import engine
-from app.tms.client import TMSError, TMSNotFound, TMSUnavailable, get_client
+from app.tms.client import TMSError, TMSNotFound, TMSUnavailable, deadline_scope, get_client
 
 log = logging.getLogger("app.api.eval")
 
 router = APIRouter(prefix="/api/eval", tags=["eval"])
+
+# The opted-out check at the start is a safety read, but it must not hold the start for a minute:
+# a short budget and one retry, and the result is kept as the shipment snapshot for the write pre-check.
+START_SHIPMENT_READ_SECONDS = 5.0
 
 
 class StartConversation(BaseModel):
@@ -62,15 +66,21 @@ async def start_conversation(body: StartConversation):
         return _error(404, "NDR_NOT_FOUND", f"No NDR for AWB {awb}")
 
     try:
-        shipment = await client.get_shipment(awb)
+        with deadline_scope(START_SHIPMENT_READ_SECONDS):
+            shipment = await client.get_shipment(awb, max_retries=1)
     except TMSNotFound:
         shipment = {}
     except TMSError as exc:  # the conversation can still start; write-backs re-check the shipment
         log.warning("eval start: shipment read failed tenant=%s code=%s", tenant, exc.code)
         shipment = {}
+    if shipment:
+        writeback.remember_shipment(tenant, awb, shipment)
     if shipment.get("opted_out"):
         # The TMS says this customer opted out: honour it locally so nothing is ever sent.
         db.add_optout((ndr.get("customer") or {}).get("phone"), awb, tenant)
+    elif shipment:
+        # An earlier STOP for this shipment that never reached the TMS: send it now (same key).
+        await writeback.retry_unknown(conversation_id=None, awb=awb, api_key=api_key, action="opt_out")
 
     db.upsert_ndr(ndr, tenant, source="eval")
     started = await engine.start_conversation(ndr, api_key, channel="eval")

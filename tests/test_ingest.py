@@ -208,27 +208,84 @@ async def test_webhook_registration_failure_is_logged_not_raised(engine, monkeyp
 # POST /webhooks/tms
 # ---------------------------------------------------------------------------
 
+class TMSNdrs:
+    """The TMS's own NDR store, answering GET /v1/ndr?awb= for the webhook's re-read."""
+
+    def __init__(self, *ndrs: dict) -> None:
+        self.by_awb = {n["awb"]: n for n in ndrs}
+        self.lookups: list[str] = []
+
+    def __call__(self, request: httpx.Request) -> httpx.Response:
+        awb = request.url.params.get("awb", "")
+        self.lookups.append(awb)
+        found = self.by_awb.get(awb)
+        return httpx.Response(200, json={"data": [found] if found else [], "next_page": None})
+
+
 @pytest.fixture
-def http(engine, monkeypatch) -> TestClient:
+def tms_ndrs() -> TMSNdrs:
+    store = TMSNdrs(make_ndr(), make_ndr(2))
+    set_transport(httpx.MockTransport(store))
+    return store
+
+
+@pytest.fixture
+def http(engine, monkeypatch, tms_ndrs) -> TestClient:
     monkeypatch.setattr(settings, "tms_api_key", API_KEY)
+    monkeypatch.setattr(settings, "webhook_secret", "")
     api = FastAPI()
     api.include_router(router)
     return TestClient(api)
 
 
-def test_webhook_envelope_starts_conversation(http, engine):
+def test_webhook_envelope_starts_conversation(http, engine, tms_ndrs):
     resp = http.post("/webhooks/tms", json={"event": "ndr.created", "data": make_ndr()})
     assert resp.status_code == 200
-    body = resp.json()
-    assert body["ok"] is True and body["conversation_id"]
+    assert resp.json() == {"ok": True, "started": True}  # never a conversation id: the chat API trusts ids
+    assert tms_ndrs.lookups == [make_ndr()["awb"]]
     assert db.get_ndr(make_ndr()["ndr_id"])["source"] == "webhook"
 
 
 def test_webhook_bare_ndr_and_redelivery(http, engine):
     first = http.post("/webhooks/tms", json=make_ndr(2))
     again = http.post("/webhooks/tms", json=make_ndr(2))
-    assert first.json()["conversation_id"] and again.json() == {"ok": True, "conversation_id": None}
+    assert first.json()["started"] is True and again.json() == {"ok": True, "started": False}
     assert len(engine.started) == 1
+
+
+def test_webhook_ingests_the_tms_copy_not_the_posted_body(http, engine):
+    forged = {**make_ndr(), "customer": {"name": "Mallory", "phone": "9999999999"},
+              "address": {"line1": "Attacker Street", "city": "X", "pincode": "999999"}}
+    assert http.post("/webhooks/tms", json=forged).json()["started"] is True
+    stored = db.get_ndr(make_ndr()["ndr_id"])
+    assert stored["phone"] == make_ndr()["customer"]["phone"] and stored["customer_name"] == "Asha"
+    assert stored["address"]["line1"] == "12 MG Road"
+
+
+@pytest.mark.parametrize("spoof", [
+    make_ndr(77),                                  # an AWB the TMS has no NDR for
+    {**make_ndr(), "ndr_id": "NDR_SPOOF_1"},       # a real AWB with a made-up NDR id
+])
+def test_webhook_spoofed_ndr_starts_nothing(http, engine, spoof):
+    resp = http.post("/webhooks/tms", json={"event": "ndr.created", "data": spoof})
+    assert resp.status_code == 200 and resp.json() == {"ok": True, "ignored": True}
+    assert engine.started == [] and db.get_ndr("NDR_SPOOF_1") is None
+
+
+def test_webhook_secret_is_enforced_when_configured(http, engine, monkeypatch):
+    monkeypatch.setattr(settings, "webhook_secret", "s3cret")
+    assert http.post("/webhooks/tms", json=make_ndr()).status_code == 401
+    assert http.post("/webhooks/tms", json=make_ndr(), headers={"X-Webhook-Secret": "nope"}).status_code == 401
+    ok = http.post("/webhooks/tms", json=make_ndr(), headers={"X-Webhook-Secret": "s3cret"})
+    assert ok.status_code == 200 and ok.json()["started"] is True
+
+
+def test_webhook_tms_down_defers_to_the_poller(http, engine, monkeypatch):
+    monkeypatch.setattr(settings, "tms_max_retries", 0)
+    set_transport(httpx.MockTransport(lambda r: httpx.Response(503)))
+    resp = http.post("/webhooks/tms", json=make_ndr())
+    assert resp.status_code == 200 and resp.json() == {"ok": True, "started": False, "deferred": True}
+    assert engine.started == []
 
 
 def test_webhook_other_events_are_acknowledged(http, engine):

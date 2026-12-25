@@ -25,11 +25,12 @@
   const LANGS = { en: "English", hi: "हिन्दी", hinglish: "Hinglish", ta: "தமிழ்" };
   const STATUS_LABELS = {
     active: "Active", needs_ops: "Needs ops", resolved: "Resolved", closed: "Closed",
-    opted_out: "Opted out", failed: "Failed",
+    opted_out: "Opted out",
   };
   const OUTCOME_LABELS = {
     reattempt: "Re-attempt", address_update: "Address updated", prepaid: "Prepaid", rto: "RTO",
     opt_out: "Opted out", closed_abuse: "Closed (abuse)", no_reply: "No reply",
+    suppressed: "Suppressed (opted out earlier)", superseded: "Superseded (restarted)",
   };
   const ACTION_LABELS = {
     reattempt: "Re-attempt", address: "Address", payment_mode: "Prepaid", rto: "RTO", opt_out: "Opt-out",
@@ -59,6 +60,7 @@
     source: null,
     sseErrors: 0,
     detailSeq: 0,      // increments per detail request; stale answers are dropped
+    config: { voice_enabled: false },  // GET /api/ops/config (feature flags, no secrets)
   };
 
   // ------------------------------------------------------------------ utils
@@ -386,8 +388,13 @@
     const takeover = $("#btn-takeover");
     takeover.textContent = human ? "Release to bot" : "Take over";
     takeover.classList.toggle("btn-primary", !human);
-    const silenced = c.status === "opted_out";
-    takeover.disabled = silenced;
+    // The server says whether the customer is on the suppression list (STOP here or on another shipment).
+    const silenced = c.suppressed === true || c.status === "opted_out";
+    takeover.disabled = silenced && !human;  // a person who already has the chat can still hand it back
+    $("#optout-banner").hidden = !silenced;
+    const call = $("#btn-call");
+    call.hidden = !state.config.voice_enabled;
+    call.disabled = silenced;
     const composerOn = human && !silenced;
     $("#composer-text").disabled = !composerOn;
     $("#composer-send").disabled = !composerOn;
@@ -744,7 +751,39 @@
     } catch (err) {
       toast(err.message, "error");
     } finally {
-      btn.disabled = false;
+      renderDetail();  // re-derive the button state (it stays disabled for an opted-out customer)
+    }
+  }
+
+  async function callCustomer() {
+    const d = state.detail;
+    if (!d) return;
+    const agent = agentName();
+    if (!agent) return;
+    const ok = window.confirm("Call this customer now? They hear the voice menu: 1 morning, 2 evening, "
+      + "3 talk to the team, 9 return the parcel. Their key press is written to the TMS.");
+    if (!ok) return;
+    const btn = $("#btn-call");
+    btn.disabled = true;
+    try {
+      const res = await api(`/api/ops/conversations/${encodeURIComponent(d.conversation.id)}/call`,
+        { method: "POST", body: { agent } });
+      if (res.placed) toast(`Calling the customer (call ${res.sid || "placed"}).`, "ok");
+      else toast(res.message || `The call was not placed (${res.reason}).`, "error");
+      scheduleRefresh();
+    } catch (err) {
+      toast(err.message, "error");
+    } finally {
+      renderDetail();
+    }
+  }
+
+  async function loadConfig() {
+    try {
+      state.config = { ...state.config, ...(await api("/api/ops/config")) };
+    } catch (err) {
+      if (err.status === 401) throw err;
+      // older server without /config: keep the defaults (no call button)
     }
   }
 
@@ -809,7 +848,15 @@
     $("#live-text").textContent = text;
   }
 
+  function stopLive() {
+    if (state.source) state.source.close();
+    state.source = null;
+    clearInterval(state.pollTimer);
+    state.pollTimer = null;
+  }
+
   function startLive() {
+    stopLive();  // exactly one live-refresh mechanism at a time
     if (!("EventSource" in window)) {
       startPolling();
       return;
@@ -863,6 +910,7 @@
 
     $("#btn-more").addEventListener("click", () => loadList({ append: true }).catch((e) => toast(e.message, "error")));
     $("#btn-takeover").addEventListener("click", toggleTakeover);
+    $("#btn-call").addEventListener("click", callCustomer);
     $("#btn-poll").addEventListener("click", pollNow);
     $("#btn-simulate").addEventListener("click", simulateDialog);
     $("#btn-refresh-tms").addEventListener("click", () => loadDetail({ includeTms: true }));
@@ -890,7 +938,7 @@
       ev.preventDefault();
       setToken($("#token-input").value.trim());
       $("#token-banner").hidden = true;
-      if (state.source) state.source.close();
+      stopLive();
       boot();
     });
 
@@ -914,7 +962,7 @@
 
   async function boot() {
     try {
-      await Promise.all([loadMetrics(), loadList(), loadBrands().catch(() => null)]);
+      await Promise.all([loadMetrics(), loadList(), loadBrands().catch(() => null), loadConfig()]);
       const m = location.hash.match(/^#c=(.+)$/);
       if (m) await selectConversation(decodeURIComponent(m[1]));
       startLive();

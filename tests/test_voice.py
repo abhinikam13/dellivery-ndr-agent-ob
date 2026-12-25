@@ -5,6 +5,7 @@ monkeypatched or, in the end-to-end test, runs against the in-process fake TMS.
 """
 from __future__ import annotations
 
+import asyncio
 import base64
 from datetime import date
 from pathlib import Path
@@ -356,3 +357,116 @@ async def test_retried_callback_books_exactly_once(fake_tms, add_ndr, voice_env,
     assert shipment["next_attempt"] == {"date": "2026-12-23", "slot": "evening"}
     assert fake_tms.count_events(ndr["awb"], "REATTEMPT_SCHEDULED") == 1
     assert fake_tms.double_booked() == []
+
+
+# ---------------------------------------------------------------------------
+# The real application: router mounted, console call button, guards
+# ---------------------------------------------------------------------------
+
+def _signed_gather(api, conversation_id: str, form: dict[str, str], *, token: str = "twilio-secret"):
+    """POST a Twilio callback through the full app with a valid X-Twilio-Signature."""
+    path = f"/api/voice/gather/{conversation_id}?attempt=1"
+    signature = voice_api.twilio_signature(BASE_URL + path, list(form.items()), token)
+    return api.post(path, data=form, headers={"X-Twilio-Signature": signature})
+
+
+@pytest.fixture
+def voice_app(api, voice_env, monkeypatch):
+    """The full app (create_app) with voice on and the conftest fake TMS behind every TMS call."""
+    twilio = FakeTwilio()
+    monkeypatch.setattr(voice, "twilio_transport", twilio.transport)
+    api.twilio = twilio  # type: ignore[attr-defined]
+    return api
+
+
+def _eval_conversation(api, ndr: dict) -> str:
+    from tests.conftest import API_KEY as TMS_KEY
+
+    resp = api.post("/api/eval/conversations", json={"awb": ndr["awb"], "tms_api_key": TMS_KEY})
+    assert resp.status_code == 200, resp.text
+    return resp.json()["conversation_id"]
+
+
+def test_full_app_signed_gather_writes_back_to_the_tms(voice_app, add_ndr, fake_tms):
+    ndr = add_ndr("CUSTOMER_NOT_REACHABLE", "hi")
+    cid = _eval_conversation(voice_app, ndr)
+
+    resp = _signed_gather(voice_app, cid, {"CallSid": "CA1", "Digits": "1"})
+
+    assert resp.status_code == 200 and resp.headers["content-type"].startswith("application/xml")
+    assert "<Hangup/>" in resp.text and "सुबह" in resp.text
+    assert fake_tms.shipment(ndr["awb"])["next_attempt"] == {"date": "2026-12-23", "slot": "morning"}
+    conv = db.get_conversation(cid)
+    assert (conv["status"], conv["outcome"]) == ("resolved", "reattempt")
+    assert fake_tms.count_events(ndr["awb"], "REATTEMPT_SCHEDULED") == 1
+
+
+def test_full_app_rejects_a_forged_or_unsigned_callback(voice_app, add_ndr, fake_tms):
+    ndr = add_ndr()
+    cid = _eval_conversation(voice_app, ndr)
+    assert _signed_gather(voice_app, cid, {"Digits": "1"}, token="wrong-token").status_code == 403
+    assert voice_app.post(f"/api/voice/gather/{cid}?attempt=1", data={"Digits": "1"}).status_code == 403
+    assert fake_tms.writes_for(ndr["awb"]) == []
+
+
+def test_full_app_gather_writes_nothing_for_a_phone_that_opted_out_elsewhere(voice_app, add_ndr, fake_tms):
+    phone = "9123400002"
+    first = add_ndr(customer={"name": "Asha", "phone": phone, "preferred_language": None})
+    other = add_ndr(customer={"name": "Asha", "phone": phone, "preferred_language": None})
+    cid = _eval_conversation(voice_app, first)
+    stop_cid = _eval_conversation(voice_app, other)
+    voice_app.post(f"/api/eval/conversations/{stop_cid}/messages", json={"text": "STOP"})
+
+    resp = _signed_gather(voice_app, cid, {"Digits": "1"})
+
+    assert resp.status_code == 200 and "<Say" not in resp.text
+    assert fake_tms.writes_for(first["awb"]) == []
+
+
+def test_ops_config_reports_feature_flags_without_secrets(voice_app, monkeypatch):
+    body = voice_app.get("/api/ops/config").json()
+    assert body == {"voice_enabled": True, "eval_hooks_enabled": True, "llm_enabled": False}
+    monkeypatch.setattr(settings, "twilio_auth_token", "")
+    assert voice_app.get("/api/ops/config").json()["voice_enabled"] is False  # enabled but not configured
+
+
+def test_ops_call_endpoint_places_the_call_through_twilio(voice_app, add_ndr):
+    ndr = add_ndr("CUSTOMER_NOT_REACHABLE", "ta")
+    cid = _eval_conversation(voice_app, ndr)
+
+    resp = voice_app.post(f"/api/ops/conversations/{cid}/call", json={"agent": "fatima"})
+
+    assert resp.status_code == 200 and resp.json() == {"placed": True, "sid": "CA0123456789abcdef"}
+    [req] = voice_app.twilio.requests
+    form = {k: v[0] for k, v in parse_qs(req.content.decode()).items()}
+    assert form["To"] == DEMO_TO and "/api/voice/gather/" in form["Twiml"]
+    kinds = [e["type"] for e in db.list_timeline(conversation_id=cid)]
+    assert "VOICE_CALL_PLACED" in kinds and "HUMAN_ACTION" in kinds
+
+
+def test_ops_call_endpoint_refuses_opted_out_and_explains_disabled_voice(voice_app, add_ndr, monkeypatch):
+    ndr = add_ndr()
+    cid = _eval_conversation(voice_app, ndr)
+    voice_app.post(f"/api/eval/conversations/{cid}/messages", json={"text": "STOP"})
+    assert voice_app.post(f"/api/ops/conversations/{cid}/call", json={"agent": "fatima"}).status_code == 409
+
+    other = _eval_conversation(voice_app, add_ndr())
+    monkeypatch.setattr(settings, "twilio_from_number", "")
+    resp = voice_app.post(f"/api/ops/conversations/{other}/call", json={"agent": "fatima"})
+    assert resp.status_code == 503 and "TWILIO_FROM_NUMBER" in resp.json()["detail"]
+    monkeypatch.setattr(settings, "voice_enabled", False)
+    resp = voice_app.post(f"/api/ops/conversations/{other}/call", json={"agent": "fatima"})
+    assert resp.status_code == 503 and "VOICE_ENABLED" in resp.json()["detail"]
+    assert voice_app.twilio.requests == []
+
+
+async def test_gather_and_chat_confirmation_cannot_both_write(fake_tms, add_ndr, voice_env):
+    """A key press racing the customer's chat "yes" on the same conversation: one writer, one booking."""
+    from app.agent import engine
+    from tests.conftest import API_KEY as TMS_KEY
+
+    ndr = add_ndr()
+    cid = (await engine.start_conversation(ndr, TMS_KEY, channel="eval"))["conversation"]["id"]
+    await engine.handle_customer_message(cid, "thursday evening")
+    await asyncio.gather(engine.handle_customer_message(cid, "yes"), post_gather(cid, {"Digits": "1"}))
+    assert fake_tms.count_events(ndr["awb"], "REATTEMPT_SCHEDULED") == 1

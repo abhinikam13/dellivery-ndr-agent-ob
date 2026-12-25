@@ -1,7 +1,9 @@
 """Outbound voice call for customers who do not reply on chat (bonus).
 
-The scheduler can call `place_call` for a silent conversation. We ask Twilio
-to ring the customer and play a short menu in their language:
+The scheduler calls `place_call` for a conversation handed to ops after no
+reply (when `VOICE_ENABLED`), and a desk agent can place it from the console
+("Call customer", `POST /api/ops/conversations/{id}/call`). We ask Twilio to
+ring the customer and play a short menu in their language:
 
     1  delivery on the next valid day, morning
     2  the same day, evening
@@ -36,6 +38,8 @@ from app.config import settings
 logger = logging.getLogger(__name__)
 
 TWILIO_API_BASE = "https://api.twilio.com/2010-04-01"
+# Tests (and a local demo without Twilio) route the Calls.json request here instead of the network.
+twilio_transport: httpx.AsyncBaseTransport | None = None
 TWILIO_TIMEOUT_SECONDS = 10.0
 MAX_MENU_ATTEMPTS = 2
 """The menu is played at most this many times before the call goes to ops."""
@@ -151,7 +155,8 @@ async def place_call(conversation: dict | str, ndr: dict | None = None, *,
     }
     url = f"{TWILIO_API_BASE}/Accounts/{quote(sid, safe='')}/Calls.json"
     try:
-        async with httpx.AsyncClient(transport=transport, timeout=TWILIO_TIMEOUT_SECONDS) as client:
+        async with httpx.AsyncClient(transport=transport or twilio_transport,
+                                     timeout=TWILIO_TIMEOUT_SECONDS) as client:
             resp = await client.post(url, data=form, auth=(sid, token))
     except httpx.HTTPError as exc:
         logger.warning("voice call for conversation %s failed: %s", conversation["id"], type(exc).__name__)
@@ -165,6 +170,6 @@ async def place_call(conversation: dict | str, ndr: dict | None = None, *,
     db.add_timeline(
         conversation["awb"], "VOICE_CALL_PLACED",
         {"call_sid": call_sid, "language": lang, "menu_date": day.isoformat(), "demo_routed": True},
-        conversation_id=conversation["id"], actor="bot",
+        conversation_id=conversation["id"], actor="bot", tenant=conversation.get("tenant"),
     )
     return {"placed": True, "sid": call_sid}

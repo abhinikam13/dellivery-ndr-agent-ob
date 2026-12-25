@@ -163,8 +163,8 @@ async def test_429_drains_bucket_and_honours_retry_after(clock):
     await client.get_shipment("DLV1")
     assert len(seen_at) == 2
     assert seen_at[1] - seen_at[0] >= 7.0
-    # The 429 emptied the bucket: the retry consumed a freshly refilled token, not the old balance.
-    assert tms.rate_limiter(API_KEY).tokens < 1.0
+    # The 429 blocked the limiter until Retry-After passed; the retry went out only then.
+    assert tms.rate_limiter(API_KEY).blocked_until == pytest.approx(seen_at[0] + 7.0)
 
 
 async def test_deadline_bounds_a_logical_call(clock, monkeypatch):
@@ -340,11 +340,27 @@ def test_get_client_is_cached_per_key_and_reset_by_set_transport():
 # Rate limiter
 # ---------------------------------------------------------------------------
 
-async def test_token_bucket_caps_throughput(clock):
-    bucket = TokenBucket(6)  # 6 per minute -> one token every 10 s after the initial burst
-    for _ in range(10):
+async def test_limiter_caps_throughput_per_sliding_minute(clock):
+    bucket = TokenBucket(6)  # at most 6 in any 60 s window (the TMS counts a sliding minute)
+    stamps = []
+    for _ in range(13):
         await bucket.acquire("high")
-    assert clock.now - 1000.0 == pytest.approx(40.0)
+        stamps.append(clock.now - 1000.0)
+    assert stamps == [0.0] * 6 + [pytest.approx(60.0)] * 6 + [pytest.approx(120.0)]
+    # never more than 6 inside any 60 s window
+    assert all(sum(1 for t in stamps if start <= t < start + 60) <= 6 for start in stamps)
+
+
+async def test_limiter_never_exceeds_the_tms_window_under_concurrency(clock):
+    bucket = TokenBucket(30)
+    stamps: list[float] = []
+
+    async def one() -> None:
+        await bucket.acquire("high")
+        stamps.append(clock.now - 1000.0)
+
+    await asyncio.gather(*[one() for _ in range(100)])
+    assert sum(1 for t in stamps if t < 60) == 30
 
 
 async def test_low_priority_keeps_a_quarter_in_reserve(clock):
@@ -354,8 +370,8 @@ async def test_low_priority_keeps_a_quarter_in_reserve(clock):
     assert clock.now == 1000.0  # 2 tokens left
     await bucket.acquire("high")  # high priority may dip into the reserve
     assert clock.now == 1000.0
-    await bucket.acquire("low")  # 1 token left: low waits for 2 more (7.5 s each at 8/min)
-    assert clock.now - 1000.0 == pytest.approx(15.0)
+    await bucket.acquire("low")  # 1 slot left: low waits until the window has 3 free (the first ones expire)
+    assert clock.now - 1000.0 == pytest.approx(60.0)
 
 
 async def test_bucket_wait_past_deadline_raises(clock):
@@ -378,4 +394,47 @@ async def test_client_calls_share_the_per_key_limit(clock, monkeypatch):
     for _ in range(5):
         await get_client(API_KEY).get_shipment("DLV1")
     assert calls[:3] == [1000.0] * 3
-    assert calls[3] == pytest.approx(1020.0) and calls[4] == pytest.approx(1040.0)
+    assert calls[3] == pytest.approx(1060.0) and calls[4] == pytest.approx(1060.0)
+
+
+async def test_limiter_follows_a_changed_rate_setting(monkeypatch):
+    first = tms.rate_limiter("k-change")
+    monkeypatch.setattr(settings, "tms_rate_limit_per_min", 10)
+    assert tms.rate_limiter("k-change") is not first and tms.rate_limiter("k-change").limit == 10
+
+
+async def test_deadline_scope_caps_every_call_inside_it(clock, monkeypatch):
+    monkeypatch.setattr(settings, "tms_max_retries", 50)
+    calls = []
+
+    def handler(request: httpx.Request) -> httpx.Response:
+        calls.append(clock.now)
+        return httpx.Response(503, json={"error": {"code": "DOWN"}})
+
+    client = use(handler)
+    with tms.deadline_scope(3.0):
+        with pytest.raises(TMSUnavailable) as exc:
+            await client.get_shipment("DLV1")
+    assert clock.now - 1000.0 <= 3.0
+    assert exc.value.maybe_committed  # a 5xx may have been processed
+    assert tms.remaining_budget() is None
+
+
+async def test_429s_only_are_known_not_committed(clock, monkeypatch):
+    monkeypatch.setattr(settings, "tms_max_retries", 2)
+
+    def handler(request: httpx.Request) -> httpx.Response:
+        return httpx.Response(429, headers={"Retry-After": "1"}, json={"error": {"code": "RATE_LIMITED"}})
+
+    with pytest.raises(TMSUnavailable) as exc:
+        await use(handler).reattempt("DLV1", "2026-12-23", "morning", None, idempotency_key="k")
+    assert exc.value.code == "RATE_LIMITED" and not exc.value.maybe_committed
+
+
+async def test_exhausted_budget_sends_nothing(clock):
+    calls = []
+    client = use(lambda r: calls.append(r) or httpx.Response(200, json=shipment()))
+    with tms.deadline_scope(0.0):
+        with pytest.raises(TMSUnavailable) as exc:
+            await client.reattempt("DLV1", "2026-12-23", "morning", None, idempotency_key="k")
+    assert calls == [] and exc.value.code == "DEADLINE" and not exc.value.maybe_committed

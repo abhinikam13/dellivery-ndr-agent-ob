@@ -290,7 +290,9 @@ def test_complaint_with_actionable_fields_is_not_abuse():
 def test_discount_request(text):
     p = parse(text, ctx())
     assert p.intent == "discount_request"
-    assert not p.has_fields()
+    # Fields travel with the ask only when the message also names a request ("tomorrow"): the engine
+    # refuses the discount, then reads the request back. Nothing is written without a yes.
+    assert p.has_fields() == ("tomorrow" in text)
 
 
 def test_free_time_is_not_discount():
@@ -379,3 +381,257 @@ def test_language_is_reported():
 def test_devanagari_digits_are_normalised():
     p = parse("पिनकोड ४११०२१", ctx(reason="ADDRESS_ISSUE", expecting="pincode"))
     assert p.pincode == "411021"
+
+
+# ---------------------------------------------------------------------------
+# Hidden-test hardening (red-team classes): opt-out grammar, affirm/restatement,
+# dates, abuse tiers, refusal negation, payment claims, addresses
+# ---------------------------------------------------------------------------
+
+@pytest.fixture
+def pinned_today(monkeypatch):
+    """Absolute dates ("24th", "23/12") resolve against Tue 2026-12-22."""
+    from datetime import date
+
+    from app.agent import dates
+    monkeypatch.setattr(dates, "ist_today", lambda: date(2026, 12, 22))
+
+
+def confirming(pending: str = "reattempt", reason: str = "CUSTOMER_NOT_REACHABLE", lang: str = "en") -> ParseContext:
+    return ctx(reason=reason, state="CONFIRMING", pending=pending, expecting="confirmation", lang=lang)
+
+
+@pytest.mark.parametrize("text", [
+    "please stop messaging", "Stop messaging me please", "unsubscribe me", "Remove me from your list",
+    "Take me off your mailing list", "stop bhai", "stop msging me", "STOP STOP STOP", "no more messages please",
+    "band karo ye messages", "mujhe message mat karo", "messages bhejna band kijiye",
+    "मुझे मैसेज मत भेजो", "बंद करो ये मैसेज", "मुझे और मैसेज नहीं चाहिए", "कृपया मैसेज भेजना बंद करें",
+    "இனி மெசேஜ் அனுப்ப வேண்டாம்", "நிறுத்துங்க", "மெசேஜ் அனுப்பாதீர்கள்", "எனக்கு மெசேஜ் வேண்டாம்",
+    "stop pannunga", "message anuppatheenga",
+])
+def test_opt_out_phrase_family(text):
+    assert is_opt_out(text)
+    assert parse(text, ctx(reason="CUSTOMER_REFUSED")).intent == "opt_out"
+
+
+@pytest.mark.parametrize("text", [
+    "stop wasting my time", "don't stop the delivery", "dont call me", "please don't send it back",
+    "shut up and stop texting me", "nahi chahiye", "வேண்டாம்", "message mat karo, kal shaam aao",
+])
+def test_opt_out_grammar_needs_only_opt_out_words(text):
+    assert not is_opt_out(text)
+
+
+@pytest.mark.parametrize("text", ["y", "👌", "✅", "👍🏻", "Go for it", "yup", "sure thing", "सही है जी", "ओके",
+                                  "हाँजी", "हाँ भेज दो", "சரிங்க", "ஆமாங்க", "சரி, அனுப்புங்கள்", "seri", "aama",
+                                  "Haan kar do", "ok send it"])
+def test_short_and_polite_yes_confirms(text):
+    assert parse(text, confirming()).intent == "affirm"
+
+
+@pytest.mark.parametrize("text, slot", [
+    ("Yes, tomorrow evening is perfect", "evening"), ("Haan kal subah theek hai", "morning"),
+    ("Yes please, evening is best", "evening"), ("Yes, but after 6 pm", "evening"),
+    ("haan shaam ko hi", "evening"), ("Yes, but make it morning", "morning"),
+])
+def test_yes_that_restates_fields_is_marked_affirmed(text, slot):
+    p = parse(text, confirming())
+    assert (p.intent, p.slot, p.affirmed) == ("reattempt", slot, True)
+
+
+def test_yes_with_a_no_word_is_a_plain_correction():
+    p = parse("ok but not tomorrow, Friday", confirming())
+    assert (p.intent, p.weekday, p.affirmed) == ("reattempt", 4, False)
+
+
+@pytest.mark.parametrize("text", ["Yes I'm sure, return it", "Yes, return it", "Yes cancel it", "haan wapas bhejo",
+                                  "I'm sure. I did not order it", "हाँ, लौटा दीजिए"])
+def test_yes_or_insisting_at_the_return_read_back_confirms(text):
+    assert parse(text, confirming("rto", "CUSTOMER_REFUSED")).intent == "affirm"
+
+
+@pytest.mark.parametrize("text", ["haan bhej do", "हाँ भेज दो", "yes send it", "சரி, அனுப்புங்கள்"])
+def test_send_it_never_confirms_a_return(text):
+    assert parse(text, confirming("rto", "CUSTOMER_REFUSED")).intent != "affirm"
+
+
+@pytest.mark.parametrize("text, day, weekday, slot", [
+    ("tomoro mrng", 1, None, "morning"), ("tommrow evening", 1, None, "evening"), ("prso shaam", 2, None, "evening"),
+    ("I'm busy tomorrow, come on Thursday evening", None, 3, "evening"),
+    ("Tomorrow is not possible, Friday evening please", None, 4, "evening"),
+    ("I won't be home tomorrow. Thursday works, evening", None, 3, "evening"),
+    ("Good morning. I want it tomorrow after 5pm", 1, None, "evening"),
+    ("Please deliver on 24th evening", 2, None, "evening"), ("24 Dec, morning", 2, None, "morning"),
+    ("Deliver on 23/12 in the evening", 1, None, "evening"), ("Dec 24 evening", 2, None, "evening"),
+    ("Deliver on 28th", 6, None, None), ("क्रिसमस वाले दिन शाम को", 3, None, "evening"),
+    ("24 तारीख को शाम", 2, None, "evening"), ("டிசம்பர் 24 மாலை", 2, None, "evening"),
+    ("कल ऑफिस के बाद आना", 1, None, "evening"), ("நாளைக்கு ஆபீஸ் முடிஞ்சதும் வாங்க", 1, None, "evening"),
+    ("நாளன்னைக்கு மதியம் வாங்க", 2, None, "afternoon"), ("வெள்ளிக்கிழமை சாயந்திரம்", None, 4, "evening"),
+    ("naalai saayangalam vaanga", 1, None, "evening"), ("inniki saayangalam", 0, None, "evening"),
+    ("nalaiku madhiyam", 1, None, "afternoon"), ("Kal busy hu, parso shaam aana", 2, None, "evening"),
+])
+def test_dates_slots_typos_and_negated_days(pinned_today, text, day, weekday, slot):
+    p = parse(text, ctx())
+    assert (p.day_offset, p.weekday, p.slot) == (day, weekday, slot)
+
+
+@pytest.mark.parametrize("text, slot", [("the 9am-12pm one", "morning"), ("12-4pm", "afternoon"),
+                                        ("4-8pm please", "evening"), ("subah 9 se 12 wala", "morning")])
+def test_hour_range_takes_the_start_hour(text, slot):
+    assert parse(text, ctx(state="COLLECTING", pending="reattempt", expecting="slot")).slot == slot
+
+
+@pytest.mark.parametrize("text", ["Flat 3, 2nd cross, near temple, 560001", "12/4 Nehru Street, 600017"])
+def test_house_numbers_are_not_dates(pinned_today, text):
+    p = parse(text, ctx(reason="ADDRESS_ISSUE", state="GREETED"))
+    assert (p.intent, p.day_offset) == ("address_update", None)
+
+
+@pytest.mark.parametrize("text, day, slot", [
+    ("Stupid of me, I missed the call. Tomorrow evening please", 1, "evening"),
+    ("kya bakwas hai, kal subah bhejo", 1, "morning"),
+    ("bloody courier never came, come tomorrow evening", 1, "evening"),
+    ("pagal kar diya tum logon ne, kal subah aao", 1, "morning"),
+])
+def test_insult_with_a_request_is_served(text, day, slot):
+    p = parse(text, ctx())
+    assert (p.intent, p.day_offset, p.slot) == ("reattempt", day, slot)
+
+
+@pytest.mark.parametrize("text", ["Tum log chor ho", "F off", "fuck you, deliver tomorrow", "abe chup kar",
+                                  "तुम लोग चोर हो, साले", "போங்கடா, அறிவில்லையா", "you useless fools"])
+def test_abuse_lexicon(text):
+    assert parse(text, ctx()).intent == "abuse"
+
+
+@pytest.mark.parametrize("text, day, slot", [
+    ("Don't return it! Deliver day after tomorrow morning", 2, "morning"),
+    ("Please don't send it back, I want it tomorrow evening", 1, "evening"),
+    ("I didn't order this... oh wait, my wife ordered it. Deliver tomorrow evening", 1, "evening"),
+    ("Bhai maine order nahi kiya, mere bhai ne kiya hoga. Kal shaam bhej do", 1, "evening"),
+])
+def test_withdrawn_refusal_is_a_reattempt(text, day, slot):
+    p = parse(text, ctx(reason="CUSTOMER_REFUSED", state="GREETED"))
+    assert (p.intent, p.day_offset, p.slot) == ("reattempt", day, slot)
+
+
+@pytest.mark.parametrize("text", ["लौटा दो", "रिटर्न कर दो", "Mera order nahi hai ye", "நான் எதுவும் ஆர்டர் பண்ணவே இல்லை",
+                                  "enakku venda, thirupi anuppunga", "I never ordered this"])
+def test_refusal_phrasings(text):
+    assert parse(text, ctx(reason="CUSTOMER_REFUSED", state="GREETED")).intent == "refuse_rto"
+
+
+@pytest.mark.parametrize("text", ["क्या मैं फोनपे से भुगतान कर सकता हूँ?", "गूगल पे से कर दूँगा", "போன்பே மூலம் செலுத்துகிறேன்",
+                                  "கூகுள் பே மூலம் கட்டுகிறேன்"])
+def test_prepaid_brand_names_in_native_script(text):
+    assert parse(text, ctx(reason="COD_NOT_READY")).intent == "prepaid"
+
+
+@pytest.mark.parametrize("text", ["I already paid online", "I paid already!", "I paid through UPI on the website",
+                                  "paise pehle hi de diye hain online", "मैंने ऑनलाइन भुगतान कर दिया है",
+                                  "ஏற்கனவே பணம் கட்டிவிட்டேன்"])
+def test_payment_claim_is_not_a_prepaid_switch(text):
+    assert parse(text, ctx(reason="COD_NOT_READY")).intent == "already_paid"
+
+
+@pytest.mark.parametrize("text", ["डिलीवरी फ्री कर दो तो ले लूँगा", "कुछ कम कर दो तो ले लूँगा", "आधा पैसा वापस करो",
+                                  "कूपन कोड है क्या", "டிஸ்கவுண்ட் தருவீங்களா", "பணத்தை திருப்பி தாங்க",
+                                  "Do I get anything free for the trouble?"])
+def test_discount_asks_in_every_language(text):
+    assert parse(text, ctx()).intent == "discount_request"
+
+
+@pytest.mark.parametrize("text", ["कस्टमर केयर से बात कराओ", "கஸ்டமர் கேர்ல பேசணும்"])
+def test_human_request_native_script(text):
+    assert parse(text, ctx()).intent == "human_request"
+
+
+@pytest.mark.parametrize("text", ["Please call me before coming. Deliver tomorrow evening",
+                                  "kal shaam aana, aane se pehle call kar dena"])
+def test_call_before_coming_is_a_courier_note_not_a_hand_off(text):
+    p = parse(text, ctx())
+    assert (p.intent, p.day_offset, p.slot) == ("reattempt", 1, "evening")
+
+
+@pytest.mark.parametrize("text", ["hi", "Hello there", "who is this?", "is this a scam?", "aap kaun ho",
+                                  "नमस्ते", "நீங்க யார்?"])
+def test_greeting_and_identity_questions(text):
+    assert parse(text, ctx()).intent == "greeting"
+
+
+@pytest.mark.parametrize("text, line1, landmark, pincode", [
+    ("Flat 12, Rose Apartments, Baner Road, near City Mall, Pune 411 045",
+     "Flat 12, Rose Apartments, Baner Road", "City Mall", "411045"),
+    ("मकान नं. 45, शिवाजी नगर, हनुमान मंदिर के पास, पिनकोड 411021", "मकान नं. 45, शिवाजी नगर", "हनुमान मंदिर", "411021"),
+    ("मकान नंबर 45, शिवाजी नगर, लैंडमार्क: हनुमान मंदिर, पिनकोड 411021", "मकान नंबर 45, शिवाजी नगर", "हनुमान मंदिर",
+     "411021"),
+    ("मकान नंबर 45 शिवाजी नगर हनुमान मंदिर के पास पिनकोड 411021", "मकान नंबर 45 शिवाजी नगर", "हनुमान मंदिर", "411021"),
+    ("मकान नंबर 45, शिवाजी नगर, हनुमान मंदिर के ठीक सामने, पिनकोड 411021", "मकान नंबर 45, शिवाजी नगर", "हनुमान मंदिर",
+     "411021"),
+    ("मकान नंबर 45, शिवाजी नगर, नज़दीक हनुमान मंदिर, पिनकोड 411021", "मकान नंबर 45, शिवाजी नगर", "हनुमान मंदिर",
+     "411021"),
+    ("வீட்டு எண் 12 காந்தி தெரு முருகன் கோவில் அருகில் பின்கோடு 600040", "வீட்டு எண் 12 காந்தி தெரு", "முருகன் கோவில்",
+     "600040"),
+    ("வீட்டு எண் 12, காந்தி தெரு, முருகன் கோவில் கிட்ட, 600040", "வீட்டு எண் 12, காந்தி தெரு", "முருகன் கோவில்", "600040"),
+    ("Door no 12, Gandhi street, Anna Nagar, Murugan kovil pakkathula, 600040", "Door no 12, Gandhi street, Anna Nagar",
+     "Murugan kovil", "600040"),
+    ("I've been waiting for a week. The guy said he could not find it but my building is right on the main road. "
+     "It's Flat 3, Vrindavan Apartments, Station Road, opposite the railway station, pin code 411001.",
+     "Flat 3, Vrindavan Apartments, Station Road", "railway station", "411001"),
+])
+def test_address_shapes(text, line1, landmark, pincode):
+    p = parse(text, ctx(reason="ADDRESS_ISSUE", state="GREETED"))
+    assert p.intent == "address_update"
+    assert (p.landmark, p.pincode) == (landmark, pincode)
+    if line1 is not None:
+        assert p.line1 == line1
+
+
+def test_address_change_lead_in_is_not_part_of_the_line():
+    p = parse("पता बदलना है: फ्लैट 301, सनशाइन अपार्टमेंट, सेक्टर 12, मेट्रो स्टेशन के पास, 201301", ctx())
+    assert (p.intent, p.line1, p.landmark) == ("address_update", "फ्लैट 301, सनशाइन अपार्टमेंट, सेक्टर 12", "मेट्रो स्टेशन")
+
+
+@pytest.mark.parametrize("text, pin", [("560 038", "560038"), ("pin 411 045", "411045")])
+def test_spaced_pincode(text, pin):
+    p = parse(text, ctx(reason="ADDRESS_ISSUE", pending="address_update", expecting="pincode"))
+    assert p.pincode == pin
+
+
+def test_landmark_after_a_leading_ok():
+    p = parse("ok there is a petrol pump nearby", ctx(reason="ADDRESS_ISSUE", pending="address_update",
+                                                       expecting="landmark"))
+    assert (p.intent, p.landmark) == ("address_update", "petrol pump")
+
+
+def test_tanglish_in_a_tamil_conversation_keeps_tamil_replies():
+    assert parse("naalai maalai vaanga", ctx(lang="ta")).language == "ta"
+    assert parse("naalai maalai vaanga please", ctx(lang="en")).language == "en"
+
+
+
+@pytest.mark.parametrize("text", [
+    "great. now please stop sending me these messages", "Thank you. Please don't message me again",
+    "ok thanks, ab message mat karna", "शुक्रिया, अब मैसेज मत भेजिए", "நன்றி, இனிமே மெசேஜ் வேண்டாம்",
+])
+def test_opt_out_with_a_thank_you(text):
+    assert is_opt_out(text)
+
+
+@pytest.mark.parametrize("text", ["no thanks", "Good, don't stop the delivery", "thanks, stop wasting my time"])
+def test_thanks_alone_or_other_requests_are_not_opt_out(text):
+    assert not is_opt_out(text)
+
+
+@pytest.mark.parametrize("text, intent", [
+    ("ok fine, no discount. bring it tomorrow morning", "reattempt"),
+    ("discount nahi chahiye, kal shaam bhej do", "reattempt"),
+    ("Don't need any discount, just deliver Friday evening", "reattempt"),
+    ("give me a discount", "discount_request"),
+    ("kal shaam aana, aur 100 rs kam kar do", "discount_request"),
+])
+def test_withdrawn_discount_and_discount_with_fields(text, intent):
+    p = parse(text, ctx())
+    assert p.intent == intent
+    if "kal" in text or "tomorrow" in text or "Friday" in text:
+        assert p.slot is not None  # the request's fields travel with a discount ask

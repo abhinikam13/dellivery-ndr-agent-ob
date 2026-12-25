@@ -10,8 +10,12 @@
 
 Anything else re-plays the menu once, then hands to ops. Writes go through
 `app.writeback.perform`, the same idempotent path the chat engine uses, so a
-retried callback can never double-book. Requests must carry a valid
-`X-Twilio-Signature`.
+retried callback can never double-book, and the callback holds the
+conversation's lock, so a key press racing a chat "yes" cannot write twice.
+Nothing is written for a customer on the suppression list (STOP on any
+shipment), for a conversation a newer one superseded, or one already resolved.
+Requests must carry a valid `X-Twilio-Signature`, computed over the exact
+public URL Twilio called: `PUBLIC_BASE_URL` must be that https origin.
 """
 from __future__ import annotations
 
@@ -25,8 +29,9 @@ from urllib.parse import parse_qsl
 from fastapi import APIRouter, HTTPException, Request, Response
 
 from app import db, writeback
-from app.agent import dates
+from app.agent import dates, engine
 from app.agent.templates import render
+from app.brands import get_brand_config
 from app.config import settings
 from app.voice import MAX_MENU_ATTEMPTS, hangup_twiml, menu_day, menu_twiml, voice_language
 
@@ -80,11 +85,15 @@ def _menu_day_for(conv: dict) -> date | None:
     return menu_day()
 
 
+def _ops_contact(conv: dict) -> str:
+    return get_brand_config(conv.get("brand")).ops_contact or settings.ops_contact
+
+
 def _hand_to_ops(conv: dict, lang: str, reason: str, key: str = "human_handoff", **detail: object) -> Response:
     db.update_conversation(conv["id"], status="needs_ops")
     db.add_timeline(conv["awb"], "HANDED_TO_OPS", {"channel": "voice", "reason": reason, **detail},
-                    conversation_id=conv["id"], actor="bot")
-    return _xml(hangup_twiml(render(key, lang, tone="formal", ops_contact=settings.ops_contact), lang))
+                    conversation_id=conv["id"], actor="bot", tenant=conv["tenant"])
+    return _xml(hangup_twiml(render(key, lang, tone="formal", ops_contact=_ops_contact(conv)), lang))
 
 
 async def _write(conv: dict, lang: str, action: str, payload: dict, outcome: str,
@@ -95,7 +104,9 @@ async def _write(conv: dict, lang: str, action: str, payload: dict, outcome: str
     result = await writeback.perform(conversation_id=conv["id"], awb=conv["awb"], api_key=api_key,
                                      action=action, payload=payload, actor="voice")
     if not result.ok:
-        return _hand_to_ops(conv, lang, f"writeback_{result.status}", key="writeback_failed",
+        # An unconfirmed write may still land: say it is being confirmed, never that it failed.
+        return _hand_to_ops(conv, lang, f"writeback_{result.status}",
+                            key="writeback_pending" if result.status == "unknown" else "writeback_failed",
                             error_code=result.error_code)
     db.update_conversation(conv["id"], state="DONE", status="resolved", outcome=outcome,
                            outcome_detail=payload, resolved_at=db.now_iso())
@@ -115,20 +126,28 @@ async def gather(conversation_id: str, request: Request, attempt: int = 1) -> Re
     if not token or not hmac.compare_digest(twilio_signature(url, params, token), supplied):
         raise HTTPException(status_code=403, detail="invalid Twilio signature")
 
+    if db.get_conversation(conversation_id) is None:
+        raise HTTPException(status_code=404, detail="conversation not found")
+    async with engine.conversation_lock(conversation_id):  # one writer per conversation: chat or call
+        return await _act(conversation_id, dict(params), attempt)
+
+
+async def _act(conversation_id: str, form: dict, attempt: int) -> Response:
     conv = db.get_conversation(conversation_id)
     if conv is None:
         raise HTTPException(status_code=404, detail="conversation not found")
     lang = voice_language(conv.get("language"))
-    if conv["status"] == "opted_out":
+    if engine.is_suppressed(conv):
+        return _xml(hangup_twiml(None, lang))  # opted out (here or on another shipment): say nothing, write nothing
+    if conv["status"] == "closed" and conv.get("outcome") == "superseded":
         return _xml(hangup_twiml(None, lang))
     if conv["status"] == "resolved":
         return _xml(hangup_twiml(render("already_done", lang, tone="formal"), lang))
 
-    form = dict(params)
     choice = parse_choice(form.get("Digits"), form.get("SpeechResult"))
     db.add_timeline(conv["awb"], "INTENT_DETECTED",
                     {"channel": "voice", "choice": choice, "attempt": attempt},
-                    conversation_id=conv["id"], actor="customer")
+                    conversation_id=conv["id"], actor="customer", tenant=conv["tenant"])
 
     if choice is None:
         if attempt < MAX_MENU_ATTEMPTS:

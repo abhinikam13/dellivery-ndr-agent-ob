@@ -103,6 +103,7 @@ CREATE INDEX IF NOT EXISTS ix_msg_conv ON messages(conversation_id, id);
 CREATE TABLE IF NOT EXISTS timeline_events (
     id              INTEGER PRIMARY KEY AUTOINCREMENT,
     awb             TEXT NOT NULL,
+    tenant          TEXT,               -- every grader key gets the same AWBs: views filter by tenant
     conversation_id TEXT,
     type            TEXT NOT NULL,
     detail_json     TEXT,
@@ -119,7 +120,7 @@ CREATE TABLE IF NOT EXISTS writebacks (
     conversation_id TEXT,
     action          TEXT NOT NULL,      -- reattempt | address | payment_mode | rto | opt_out
     payload_json    TEXT NOT NULL,
-    status          TEXT NOT NULL,      -- pending | succeeded | rejected | failed
+    status          TEXT NOT NULL,      -- pending | succeeded | rejected | failed | unknown
     attempts        INTEGER DEFAULT 0,
     last_error      TEXT,
     response_json   TEXT,
@@ -179,6 +180,7 @@ def init_db(path: str | None = None) -> None:
         _conn = _connect(path)
         _conn_path = path
         _migrate_optouts(_conn)
+        _migrate_timeline_tenant(_conn)
         _conn.executescript(SCHEMA)
 
 
@@ -194,6 +196,19 @@ def _migrate_optouts(c: sqlite3.Connection) -> None:
            INSERT OR IGNORE INTO optouts(tenant, phone_hash, awb, created_at)
                SELECT COALESCE(tenant, ''), phone_hash, awb, created_at FROM optouts_old;
            DROP TABLE optouts_old;"""
+    )
+
+
+def _migrate_timeline_tenant(c: sqlite3.Connection) -> None:
+    """Add `timeline_events.tenant` to an older database and fill it from the conversations."""
+    cols = {row["name"] for row in c.execute("PRAGMA table_info(timeline_events)")}
+    if not cols or "tenant" in cols:
+        return
+    c.executescript(
+        """ALTER TABLE timeline_events ADD COLUMN tenant TEXT;
+           UPDATE timeline_events SET tenant = (SELECT tenant FROM conversations c
+                                                WHERE c.id = timeline_events.conversation_id)
+           WHERE tenant IS NULL AND conversation_id IS NOT NULL;"""
     )
 
 
@@ -468,18 +483,27 @@ def list_messages(conv_id: str, after_id: int = 0) -> list[dict]:
 # ---------------------------------------------------------------------------
 
 def add_timeline(awb: str, type_: str, detail: dict | None = None, *, conversation_id: str | None = None,
-                 actor: str = "system") -> dict:
+                 actor: str = "system", tenant: str | None = None) -> dict:
+    """Record a timeline event. `tenant` defaults to the conversation's tenant."""
     ts = now_iso()
+    if tenant is None and conversation_id:
+        row = query_one("SELECT tenant FROM conversations WHERE id=?", (conversation_id,))
+        tenant = row["tenant"] if row else None
     cur = execute(
-        "INSERT INTO timeline_events(awb, conversation_id, type, detail_json, actor, created_at) VALUES (?,?,?,?,?,?)",
-        (awb, conversation_id, type_, dumps(detail or {}), actor, ts),
+        "INSERT INTO timeline_events(awb, tenant, conversation_id, type, detail_json, actor, created_at) "
+        "VALUES (?,?,?,?,?,?,?)",
+        (awb, tenant, conversation_id, type_, dumps(detail or {}), actor, ts),
     )
-    return {"id": cur.lastrowid, "awb": awb, "conversation_id": conversation_id, "type": type_,
+    return {"id": cur.lastrowid, "awb": awb, "tenant": tenant, "conversation_id": conversation_id, "type": type_,
             "detail": detail or {}, "actor": actor, "created_at": ts}
 
 
-def list_timeline(*, awb: str | None = None, conversation_id: str | None = None) -> list[dict]:
-    if awb:
+def list_timeline(*, awb: str | None = None, conversation_id: str | None = None,
+                  tenant: str | None = None) -> list[dict]:
+    """Events for a shipment (optionally one tenant's only) or for one conversation, oldest first."""
+    if awb and tenant:
+        rows = query("SELECT * FROM timeline_events WHERE awb=? AND tenant=? ORDER BY id", (awb, tenant))
+    elif awb:
         rows = query("SELECT * FROM timeline_events WHERE awb=? ORDER BY id", (awb,))
     else:
         rows = query("SELECT * FROM timeline_events WHERE conversation_id=? ORDER BY id", (conversation_id,))
@@ -518,8 +542,11 @@ def upsert_writeback(key: str, *, awb: str, tenant: str, conversation_id: str | 
     return get_writeback(key)  # type: ignore[return-value]
 
 
-def list_writebacks(*, awb: str | None = None, conversation_id: str | None = None) -> list[dict]:
-    if awb:
+def list_writebacks(*, awb: str | None = None, conversation_id: str | None = None,
+                    tenant: str | None = None) -> list[dict]:
+    if awb and tenant:
+        rows = query("SELECT * FROM writebacks WHERE awb=? AND tenant=? ORDER BY created_at", (awb, tenant))
+    elif awb:
         rows = query("SELECT * FROM writebacks WHERE awb=? ORDER BY created_at", (awb,))
     else:
         rows = query("SELECT * FROM writebacks WHERE conversation_id=? ORDER BY created_at", (conversation_id,))

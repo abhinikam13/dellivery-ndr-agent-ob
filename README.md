@@ -17,8 +17,8 @@ can take over any conversation.
 |---|---|
 | Sample-conversation outcome accuracy (300 conversations, 4 languages) | **100%** (300/300), reply language correct in 100% |
 | Same run under chaos (injected 500s, lost write responses, 429s) | **100%**, **0 double bookings** |
-| ₹ cost per rescued shipment (rules-first parsing, channel cost included) | **₹0.54** (finance threshold: ₹10) |
-| Automated tests | 579 passing, no network needed |
+| ₹ cost per rescued shipment (rules-first parsing, channel cost included) | **₹0.54–0.57** depending on the calendar (finance threshold: ₹10) |
+| Automated tests | 858 passing, no network needed |
 | Live smoke test against the real TMS sandbox | 6/6 scenarios pass |
 <!-- RESULTS:END -->
 
@@ -39,7 +39,9 @@ can take over any conversation.
 | **Bonus** Replies in Devanagari and Tamil script, pincode serviceability check, outbound voice call (Twilio) | templates, `check_pincode`, [app/voice.py](app/voice.py) |
 
 See [ARCHITECTURE.md](ARCHITECTURE.md) for the design, the state machine and the
-module contracts.
+module contracts. [docs/design-decisions.md](docs/design-decisions.md) explains
+the 14 key decisions (idempotency, confirm-before-write, turn budget, safety,
+testing) with the options considered and the trade-offs.
 
 ## How it works (one shipment)
 
@@ -85,8 +87,23 @@ and watch the console update live.
 | `ANTHROPIC_API_KEY` / `LLM_MODE` | – / `auto` | enables Claude as the fallback parser (`claude-opus-5-5` by default, `LLM_MODEL` to change) |
 | `REMINDER_AFTER_SECONDS` / `HANDOFF_AFTER_REMINDER_SECONDS` | `1800` / `1800` | one reminder after 30 min of silence, then hand to ops |
 | `OPS_TOKEN` | – | protects the console and ops API (`?token=` once, then kept in the session) |
+| `TMS_RATE_LIMIT_PER_MIN` | `24` | our own budget per sliding minute per key (the TMS allows 30; the rest is headroom for other users of the key) |
+| `TMS_TURN_BUDGET_SECONDS` | `25` | all TMS work for one customer message finishes within this; an unconfirmed write is then reported as "being confirmed" and retried in the background |
+| `WEBHOOK_SECRET` | – | if set, `POST /webhooks/tms` must carry it (`X-Webhook-Secret`); the NDR is re-read from the TMS either way |
+| `VOICE_ENABLED` and `TWILIO_*` | `false` | outbound voice call (bonus), see below |
 
 Every variable is documented in [.env.example](.env.example).
+
+### Reviewer access to the ops console
+
+The console and the ops API are protected by `OPS_TOKEN` when it is set. On
+Render the blueprint generates a random value: open the service's
+**Environment** tab, copy `OPS_TOKEN`, and open
+`https://<your-service>.onrender.com/console?token=<value>` once (the token is
+then kept for the browser session). Put that link in the submission so
+reviewers can get in. The demo blueprint keeps the background poller off, so
+the console shows only the conversations you (or the graders) start, not the
+sandbox's 2,000 NDRs.
 
 ## Evaluation hooks (graders)
 
@@ -133,18 +150,73 @@ eval hooks and mounts a disk for the SQLite database. Any container host
 
 ## Safety guarantees
 
-* **No customer PII reaches the LLM.** Phone numbers, names, house numbers,
-  pincodes and digit runs are swapped for placeholders before any Claude
-  call and restored locally. Logs pass through a redaction filter.
+* **No customer PII reaches the LLM.** Phone numbers, names (also the NDR
+  name written in Devanagari or Tamil, and names introduced as "my brother
+  Rahul Mehta"), house numbers, pincodes, spelled-out numbers and address
+  text (building, street, area and landmark names) are swapped for
+  placeholders before any Claude call and restored locally. While the bot is
+  collecting an address, the LLM is not called at all. Logs pass through a
+  redaction filter, HTTP client libraries are kept at WARNING whatever
+  `LOG_LEVEL` says, and the ops token is redacted from logged URLs.
 * **No promises.** Every customer-facing sentence is a reviewed template in
   four languages. The model extracts information but never writes replies.
-  An outbound guard blocks any refund, discount or free-delivery promise.
-* **STOP is final.** A bare `STOP` calls the TMS opt-out endpoint and adds
-  the phone hash to a local suppression list. The customer gets exactly one
-  confirmation and nothing after it: no reminders, no new conversations.
+  An outbound guard blocks refund, discount, cashback, compensation, waiver,
+  guarantee, free-delivery and money-back wording in all four languages, on
+  bot messages and on messages typed by desk agents (the API answers 422).
+* **STOP is final, in every mode.** `STOP` and its phrasings ("please stop
+  messaging", "band karo ye messages", "மெசேஜ் அனுப்ப வேண்டாம்") call the TMS
+  opt-out endpoint and add the phone hash to a local suppression list, even
+  while a desk agent owns the chat. The customer gets exactly one
+  confirmation and nothing after it: no reminders, no new conversations, no
+  agent messages, no voice calls. If the TMS is down, the opt-out is retried
+  until it lands.
 * **No double bookings.** Idempotency keys are derived from the outcome
-  itself, so they are identical across retries. A local write ledger and a
-  read-after-write check against the shipment cover lost responses.
+  itself, so they are identical across retries; a key the TMS may hold for an
+  older change is never reused for a new one. Writes for one shipment are
+  serialised, nothing is booked after a return (RTO), and a local write
+  ledger plus a read-after-write check cover lost responses. A write the TMS
+  cannot confirm is reported as "being confirmed", never as failed or done.
+
+## Outbound voice call (bonus)
+
+When a customer does not answer on chat, the agent can call them: an IVR menu
+in their language (English, Hindi or Tamil) offers 1 morning delivery on the
+next valid day, 2 evening, 3 talk to the team, 9 return the parcel. The key
+press (or a spoken answer) is written to the TMS through the same idempotent
+write-back as the chat, under the conversation's lock, and never for a
+customer who opted out. The call is placed automatically when a silent
+conversation is handed to ops, or by a desk agent with **Call customer** in
+the console (`POST /api/ops/conversations/{id}/call`; the button appears only
+when voice is configured, see `GET /api/ops/config`).
+
+Setup with a Twilio trial account:
+
+1. Sign up at twilio.com (trial). Note the **Account SID** and **Auth Token**,
+   and get a trial phone number (the caller ID).
+2. Under *Verified Caller IDs*, verify the phone you will answer. A trial
+   account can call verified numbers only. Sandbox NDR phones are fake, so
+   every call goes to this number (`VOICE_DEMO_TO_NUMBER`), never to the
+   number on the NDR.
+3. Set the variables (Render: *Environment*; locally: `.env`):
+
+   | Variable | Value |
+   |---|---|
+   | `VOICE_ENABLED` | `true` |
+   | `TWILIO_ACCOUNT_SID` | `AC...` |
+   | `TWILIO_AUTH_TOKEN` | the auth token (it also verifies Twilio's callbacks) |
+   | `TWILIO_FROM_NUMBER` | your Twilio number, E.164 (`+1...`) |
+   | `VOICE_DEMO_TO_NUMBER` | your verified phone, E.164 (`+91...`) |
+   | `PUBLIC_BASE_URL` | the public **https** origin of this service, exactly as Twilio reaches it |
+
+4. `PUBLIC_BASE_URL` must be public and exact: Twilio posts the key press to
+   `{PUBLIC_BASE_URL}/api/voice/gather/{conversation_id}`, and the callback is
+   rejected (403) unless its `X-Twilio-Signature` matches that URL. Locally,
+   use a tunnel (for example `ngrok http 8000`) and set `PUBLIC_BASE_URL` to the
+   tunnel's https URL.
+5. Open a conversation in the console and press **Call customer**.
+
+Without these variables nothing is dialled: the console hides the button and
+the API answers 503 with what is missing.
 
 ## Repository layout
 

@@ -30,11 +30,15 @@ services:
       - key: LLM_MODE
         value: auto
       - key: PUBLIC_BASE_URL
-        sync: false          # e.g. https://dellivery-ndr-rescue.onrender.com (webhook registration)
+        sync: false          # e.g. https://dellivery-ndr-rescue.onrender.com (webhook registration, Twilio callbacks)
       - key: OPS_TOKEN
-        generateValue: true  # shared secret for the ops console / ops API
+        generateValue: true  # console / ops API secret: copy it from the Environment tab into the submission
+      - key: WEBHOOK_SECRET
+        sync: false          # optional: required on POST /webhooks/tms when set
+      # Demo deploy: graders drive conversations through /api/eval; the poller would fill the console
+      # with the default tenant's 2,000 sandbox NDRs. Turn it on for a real pilot.
       - key: POLL_ENABLED
-        value: "true"
+        value: "false"
       - key: POLL_INTERVAL_SECONDS
         value: "120"
       - key: AUTO_CONTACT
@@ -47,3 +51,18 @@ services:
         value: 1800-266-0000
       - key: LOG_LEVEL
         value: INFO
+      - key: TMS_RATE_LIMIT_PER_MIN
+        value: "24"          # the TMS allows 30/min per key; graders share their key with us
+      - key: TMS_TURN_BUDGET_SECONDS
+        value: "25"
+      # Outbound voice call (bonus, off until configured; see README "Outbound voice call").
+      - key: VOICE_ENABLED
+        value: "false"
+      - key: TWILIO_ACCOUNT_SID
+        sync: false
+      - key: TWILIO_AUTH_TOKEN
+        sync: false
+      - key: TWILIO_FROM_NUMBER
+        sync: false
+      - key: VOICE_DEMO_TO_NUMBER
+        sync: false

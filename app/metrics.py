@@ -13,6 +13,10 @@ even when the TMS is down. Definitions:
 * time to resolve resolved_at - first_contact_at, in minutes (median and p90)
 * cost           Σ llm_cost_usd × USD_TO_INR + Σ outbound_messages × CHANNEL_COST_INR_PER_MESSAGE
 * ops queue      status == needs_ops OR mode == human (still open)
+
+Conversations closed as ``superseded`` (an evaluation restart replaced them with
+a fresh conversation for the same shipment) are left out of every number: they
+are the same customer and shipment counted again, not an outcome.
 """
 from __future__ import annotations
 
@@ -27,7 +31,8 @@ RESCUE_OUTCOMES: tuple[str, ...] = ("reattempt", "address_update", "prepaid")
 RESCUE_WRITEBACK_ACTIONS: tuple[str, ...] = ("reattempt", "address", "payment_mode")
 RESOLVED_STATUSES: frozenset[str] = frozenset({"resolved", "closed", "opted_out"})
 OPEN_STATUSES: frozenset[str] = frozenset({"active", "needs_ops"})
-WRITEBACK_STATUSES: tuple[str, ...] = ("succeeded", "rejected", "failed", "pending")
+WRITEBACK_STATUSES: tuple[str, ...] = ("succeeded", "rejected", "failed", "unknown", "pending")
+EXCLUDED_OUTCOMES: tuple[str, ...] = ("superseded",)
 # Midpoint of the INR 150-200 two-way freight a brand pays for every RTO (client brief).
 RTO_COST_INR: float = 175.0
 
@@ -112,8 +117,8 @@ def _where(filters: dict[str, Any]) -> tuple[str, list[Any]]:
     unknown = set(filters) - set(_EQUALITY_FILTERS) - {"since", "until"}
     if unknown:
         raise ValueError(f"unknown metrics filters: {sorted(unknown)}")
-    clauses: list[str] = []
-    params: list[Any] = []
+    clauses: list[str] = [f"COALESCE(c.outcome, '') NOT IN ({','.join('?' * len(EXCLUDED_OUTCOMES))})"]
+    params: list[Any] = list(EXCLUDED_OUTCOMES)
     for key, column in _EQUALITY_FILTERS.items():
         if filters.get(key):
             clauses.append(f"{column} = ?")
@@ -172,7 +177,7 @@ def _writeback_counts(where: str, params: list[Any]) -> dict[str, int]:
     ``"tms_replay": true`` in the detail.
     """
     scope = f"SELECT c.id FROM conversations c {where}"
-    if where:
+    if where:  # always true now (superseded conversations are excluded); kept for clarity
         wb_rows = db.query(
             f"SELECT status, COUNT(*) AS n FROM writebacks WHERE conversation_id IN ({scope}) GROUP BY status",
             tuple(params),

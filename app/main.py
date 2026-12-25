@@ -2,8 +2,9 @@
 
 Wires the HTTP routers, the web pages and the background tasks:
 
-* routers: TMS webhook, customer chat, ops console API, and the evaluation
-  hooks (only when ``EVAL_HOOKS_ENABLED=true``);
+* routers: TMS webhook, customer chat, ops console API, the Twilio voice
+  callback (it answers 404 unless ``VOICE_ENABLED``), and the evaluation hooks
+  (only when ``EVAL_HOOKS_ENABLED=true``);
 * pages: ``/`` -> ``/console`` (ops desk), ``/chat/{id}`` (customer chat),
   ``/static`` assets, ``/healthz``;
 * lifespan: logging with PII redaction, the database, the default tenant, the
@@ -24,7 +25,7 @@ from fastapi.staticfiles import StaticFiles
 
 from app import db
 from app.agent.pii import install_log_redaction
-from app.api import chat, ops, webhook
+from app.api import chat, ops, voice, webhook
 from app.config import ROOT_DIR, settings
 from app.scheduler import scheduler_loop
 from app.tms import ingest
@@ -34,6 +35,9 @@ log = logging.getLogger("app.main")
 WEB_DIR = ROOT_DIR / "web"
 STATIC_DIR = WEB_DIR / "static"
 _LOGGERS_WITH_OWN_HANDLERS = ("uvicorn", "uvicorn.error", "uvicorn.access")
+# HTTP client libraries log full request bodies (customer text, addresses) at DEBUG. They stay at
+# WARNING whatever LOG_LEVEL says: no address text in logs at any level.
+_QUIET_LOGGERS = ("anthropic", "anthropic._base_client", "httpx", "httpx2", "httpcore", "httpcore2", "hpack")
 
 
 def configure_logging() -> None:
@@ -46,6 +50,8 @@ def configure_logging() -> None:
     install_log_redaction()
     for name in _LOGGERS_WITH_OWN_HANDLERS:
         install_log_redaction(logging.getLogger(name))
+    for name in _QUIET_LOGGERS:
+        logging.getLogger(name).setLevel(logging.WARNING)
 
 
 async def _logged(coro: Coroutine, name: str) -> None:
@@ -91,6 +97,7 @@ def create_app() -> FastAPI:
     app.include_router(webhook.router)
     app.include_router(chat.router)
     app.include_router(ops.router)
+    app.include_router(voice.router)
     if settings.eval_hooks_enabled:
         from app.api import eval as eval_api
 

@@ -28,6 +28,7 @@ from fastapi.responses import StreamingResponse
 from pydantic import BaseModel, Field
 
 from app import db
+from app.agent.guard import PromiseBlocked
 from app.brands import all_brands, default_brand_config
 from app.config import settings
 from app.metrics import compute_metrics
@@ -117,12 +118,14 @@ async def get_conversation(conversation_id: str, include_tms: bool = True) -> di
     background refreshes to save TMS rate-limit budget).
     """
     conv = _conversation_or_404(conversation_id)
+    ndr = _masked_ndr(conv)
     detail: dict[str, Any] = {
-        "conversation": conv,
+        "conversation": {**conv, "suppressed": _suppressed(conv)},
         "messages": db.list_messages(conversation_id),
-        "ndr": _masked_ndr(conv),
-        "timeline": db.list_timeline(awb=conv["awb"]),
-        "writebacks": [w for w in db.list_writebacks(awb=conv["awb"]) if w["tenant"] == conv["tenant"]],
+        "ndr": ndr,
+        # Every TMS key gets the same AWBs, so the shipment view is scoped to this conversation's tenant.
+        "timeline": db.list_timeline(awb=conv["awb"], tenant=conv["tenant"]),
+        "writebacks": db.list_writebacks(awb=conv["awb"], tenant=conv["tenant"]),
     }
     if include_tms:
         detail["tms"] = await _live_shipment(conv)
@@ -130,9 +133,25 @@ async def get_conversation(conversation_id: str, include_tms: bool = True) -> di
 
 
 @router.get("/timeline/{awb}")
-def get_timeline(awb: str) -> dict[str, Any]:
-    """Our per-shipment timeline and write-back ledger."""
-    return {"awb": awb, "events": db.list_timeline(awb=awb), "writebacks": db.list_writebacks(awb=awb)}
+async def get_timeline(awb: str, tenant: str | None = Query(default=None, max_length=64),
+                       include_tms: bool = True) -> dict[str, Any]:
+    """Our per-shipment timeline and write-back ledger, next to the TMS's own timeline.
+
+    ``tenant`` scopes the view to one TMS key (the same AWB exists for every
+    key). Without it, the tenant is inferred when only one tenant knows the AWB;
+    the TMS timeline is fetched only when the tenant is known.
+    """
+    if tenant is None:
+        tenants = {r["tenant"] for r in db.query("SELECT DISTINCT tenant FROM conversations WHERE awb=?", (awb,))}
+        tenant = tenants.pop() if len(tenants) == 1 else None
+    out: dict[str, Any] = {"awb": awb, "tenant": tenant,
+                           "events": db.list_timeline(awb=awb, tenant=tenant),
+                           "writebacks": db.list_writebacks(awb=awb, tenant=tenant)}
+    if include_tms and tenant:
+        shipment = await _live_shipment({"tenant": tenant, "awb": awb})
+        out["tms"] = shipment
+        out["tms_timeline"] = shipment.get("timeline") if isinstance(shipment.get("timeline"), list) else None
+    return out
 
 
 @router.post("/conversations/{conversation_id}/takeover")
@@ -151,9 +170,20 @@ async def release(conversation_id: str, body: AgentBody) -> dict[str, Any]:
 
 @router.post("/conversations/{conversation_id}/messages")
 async def agent_message(conversation_id: str, body: AgentMessageBody) -> dict[str, Any]:
-    """Send a message to the customer as a human agent."""
+    """Send a message to the customer as a human agent (after a takeover).
+
+    409 when the bot still owns the conversation or the customer opted out;
+    422 when the text promises a refund, discount, compensation or similar.
+    """
     _conversation_or_404(conversation_id)
-    return await _call_engine("agent_send", conversation_id, body.agent, body.text)
+    try:
+        return await _engine().agent_send(conversation_id, body.agent, body.text)
+    except PromiseBlocked as exc:
+        raise HTTPException(status_code=422, detail=str(exc)) from exc
+    except LookupError as exc:
+        raise HTTPException(status_code=404, detail=str(exc) or "not found") from exc
+    except ValueError as exc:
+        raise HTTPException(status_code=409, detail=str(exc) or "not allowed in the current state") from exc
 
 
 @router.post("/conversations/{conversation_id}/actions")
@@ -169,9 +199,53 @@ async def agent_action(conversation_id: str, body: AgentActionBody) -> dict[str,
     return {"result": _as_dict(result), "conversation": db.get_conversation(conversation_id)}
 
 
+@router.post("/conversations/{conversation_id}/call")
+async def call_customer(conversation_id: str, body: AgentBody) -> dict[str, Any]:
+    """Place the outbound voice call (Twilio) for this conversation now.
+
+    Returns ``{"placed": true, "sid"}`` or ``{"placed": false, "reason", "message"}``.
+    409 when the customer opted out; 503 when voice is disabled or not configured.
+    """
+    conv = _conversation_or_404(conversation_id)
+    if _suppressed(conv):
+        raise HTTPException(status_code=409, detail="the customer opted out: no calls or messages")
+    if not settings.voice_enabled:
+        raise HTTPException(status_code=503, detail="voice calls are disabled (set VOICE_ENABLED=true)")
+    voice = _module("app.voice")
+    result = await voice.place_call(conversation_id)
+    if result.get("placed"):
+        db.add_timeline(conv["awb"], "HUMAN_ACTION", {"action": "voice_call", "call_sid": result.get("sid")},
+                        conversation_id=conversation_id, actor=f"agent:{body.agent}", tenant=conv["tenant"])
+        return result
+    reason = result.get("reason") or "unknown"
+    if reason == "opted_out":
+        raise HTTPException(status_code=409, detail="the customer opted out: no calls or messages")
+    if reason in ("disabled", "not_configured"):
+        raise HTTPException(status_code=503, detail=_VOICE_REASONS[reason])
+    return {**result, "message": _VOICE_REASONS.get(reason, f"the call was not placed ({reason})")}
+
+
+_VOICE_REASONS = {
+    "disabled": "voice calls are disabled (set VOICE_ENABLED=true)",
+    "not_configured": "voice is not configured: set TWILIO_ACCOUNT_SID, TWILIO_AUTH_TOKEN, "
+                      "TWILIO_FROM_NUMBER and VOICE_DEMO_TO_NUMBER",
+    "no_valid_date": "no bookable delivery day to offer on the call",
+    "network_error": "Twilio could not be reached; try again",
+    "unknown_conversation": "conversation not found",
+}
+
+
 # ---------------------------------------------------------------------------
 # KPIs and configuration
 # ---------------------------------------------------------------------------
+
+@router.get("/config")
+def config() -> dict[str, Any]:
+    """Feature flags the console needs (no secrets)."""
+    voice_ready = bool(settings.voice_enabled and settings.twilio_account_sid and settings.twilio_auth_token
+                       and settings.twilio_from_number and settings.voice_demo_to_number)
+    return {"voice_enabled": voice_ready, "eval_hooks_enabled": bool(settings.eval_hooks_enabled),
+            "llm_enabled": bool(settings.llm_enabled)}
 
 @router.get("/metrics")
 def metrics(
@@ -298,6 +372,14 @@ def _default_api_key() -> str:
     if not settings.tms_api_key:
         raise HTTPException(status_code=503, detail="TMS_API_KEY is not configured")
     return settings.tms_api_key
+
+
+def _suppressed(conv: dict[str, Any]) -> bool:
+    """The customer opted out (on this or another shipment of the tenant): nothing may reach them."""
+    if conv["status"] == "opted_out":
+        return True
+    ndr = db.get_ndr(conv["ndr_id"]) if conv.get("ndr_id") else None
+    return db.is_opted_out((ndr or {}).get("phone"), conv["tenant"])
 
 
 def _conversation_or_404(conversation_id: str) -> dict[str, Any]:

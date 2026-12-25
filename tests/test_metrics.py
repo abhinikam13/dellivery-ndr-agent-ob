@@ -74,7 +74,7 @@ def test_empty_database_gives_zeroes_not_errors() -> None:
     assert m["rescued_pct"] == 0.0
     assert m["median_time_to_resolve_minutes"] is None
     assert m["cost_per_rescued_inr"] is None
-    assert m["writebacks"] == {"succeeded": 0, "rejected": 0, "failed": 0, "pending": 0, "replayed": 0}
+    assert m["writebacks"] == {"succeeded": 0, "rejected": 0, "failed": 0, "unknown": 0, "pending": 0, "replayed": 0}
 
 
 def test_headline_counts(seeded) -> None:
@@ -133,7 +133,7 @@ def test_writeback_counts_including_replays(seeded) -> None:
     db.add_timeline("A", "WRITEBACK_SUCCEEDED", {"tms_replay": False}, conversation_id=seeded["a"]["id"])
     db.add_timeline("B", "WRITEBACK_SUCCEEDED", {"tms_replay": True}, conversation_id=seeded["b"]["id"])
     wb = compute_metrics()["writebacks"]
-    assert wb == {"succeeded": 4, "rejected": 0, "failed": 1, "pending": 0, "replayed": 2}
+    assert wb == {"succeeded": 4, "rejected": 0, "failed": 1, "unknown": 0, "pending": 0, "replayed": 2}
     assert compute_metrics({"language": "hi"})["writebacks"]["replayed"] == 1
 
 
@@ -160,3 +160,15 @@ def test_unknown_filter_is_an_error() -> None:
 ])
 def test_percentile(values: list[float], pct: float, expected: float | None) -> None:
     assert percentile(values, pct) == expected
+
+
+def test_superseded_conversations_are_left_out_of_every_kpi(seeded) -> None:
+    before = compute_metrics()
+    ndr = {"ndr_id": "SUP1", "awb": "SUP1", "brand": "Plum", "reason_code": "CUSTOMER_NOT_REACHABLE"}
+    conv = db.create_conversation(ndr=ndr, tenant="t1", channel="eval", language="en")
+    db.add_message(conv["id"], "bot", "hello")
+    db.update_conversation(conv["id"], status="closed", outcome="superseded", resolved_at=db.now_iso())
+    after = compute_metrics()
+    for key in ("conversations", "contacted", "resolved", "rescued"):
+        assert after[key] == before[key], key
+    assert "superseded" not in after["by_outcome"]

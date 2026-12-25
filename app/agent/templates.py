@@ -568,11 +568,67 @@ _TEMPLATES: dict[str, dict[str, _Text]] = {
         "குழுவிடம் ஒப்படைத்துள்ளோம், அவர்கள் உங்களைத் தொடர்பு கொள்வார்கள்.[[ உதவிக்கு {ops_contact} "
         "அழையுங்கள்.]]",
     },
+    # The customer asks for a delivery (or an address / payment change) after the return was confirmed.
+    "already_rto": {
+        "en": "This parcel is already being returned to the seller, so I can't book a new delivery for it."
+        "[[ If you still want it, please call {ops_contact}.]]",
+        "hi": "यह पार्सल पहले ही सेलर को लौटाया जा रहा है, इसलिए इसकी नई डिलीवरी तय नहीं हो सकती।"
+        "[[ अगर आपको यह अब भी चाहिए, तो कृपया {ops_contact} पर कॉल करें।]]",
+        "hinglish": "Ye parcel pehle hi seller ko wapas bheja ja raha hai, isliye iski nayi delivery schedule "
+        "nahi ho sakti.[[ Agar aapko ye abhi bhi chahiye, toh {ops_contact} par call kijiye.]]",
+        "ta": "இந்தப் பார்சல் ஏற்கனவே விற்பனையாளருக்குத் திருப்பி அனுப்பப்படுகிறது, அதனால் புதிய டெலிவரி "
+        "பதிவு செய்ய முடியாது.[[ இன்னும் வேண்டுமென்றால் {ops_contact} அழையுங்கள்.]]",
+    },
+    # The TMS did not confirm the write in time. It may still land, so never say it failed.
+    "writeback_pending": {
+        "en": "I've sent your request, but our system hasn't confirmed it yet. Our team is checking and will "
+        "make sure it's done. You don't need to do anything.[[ For help, call {ops_contact}.]]",
+        "hi": "हमने आपका अनुरोध भेज दिया है, पर हमारे सिस्टम से अभी पुष्टि नहीं मिली है। हमारी टीम इसे देख रही है "
+        "और काम पूरा करवाएगी। आपको कुछ और करने की ज़रूरत नहीं है।[[ मदद के लिए {ops_contact} पर कॉल करें।]]",
+        "hinglish": "Humne aapki request bhej di hai, par hamare system se abhi confirmation nahi mila hai. "
+        "Hamari team ise check kar rahi hai aur kaam poora karwayegi. Aapko kuch aur karne ki zaroorat nahi "
+        "hai.[[ Madad ke liye {ops_contact} par call kijiye.]]",
+        "ta": "உங்கள் கோரிக்கையை அனுப்பிவிட்டோம், ஆனால் எங்கள் சிஸ்டத்திலிருந்து இன்னும் உறுதிப்படுத்தல் "
+        "வரவில்லை. எங்கள் குழு இதைச் சரிபார்த்து முடித்து வைக்கும். நீங்கள் வேறு எதுவும் செய்ய வேண்டியதில்லை."
+        "[[ உதவிக்கு {ops_contact} அழையுங்கள்.]]",
+    },
     "already_done": {
         "en": "This is already done[[: {summary}]]. Anything else I can help with?",
         "hi": "यह पहले ही हो चुका है[[: {summary}]]। क्या और कोई मदद चाहिए?",
         "hinglish": "Ye pehle hi ho chuka hai[[: {summary}]]. Aur koi madad chahiye?",
         "ta": "இது ஏற்கனவே முடிந்துவிட்டது[[: {summary}]]. வேறு ஏதாவது உதவி தேவையா?",
+    },
+    # "hi" / "who is this?" / "is this a scam?": say who we are and what we need.
+    "who_we_are": {
+        "en": "This is Dellivery, the delivery partner for your[[ {brand}]] order. Our courier couldn't "
+        "complete the delivery, and I can help you fix that here. When should we deliver? Reply with a day "
+        "and time (e.g. 'tomorrow evening'), or send the correct address.",
+        "hi": "यह Dellivery है, आपके[[ {brand}]] ऑर्डर की डिलीवरी करने वाली कंपनी। हमारा कूरियर डिलीवरी पूरी "
+        "नहीं कर पाया, हम यहीं इसे ठीक करने में आपकी मदद कर सकते हैं। डिलीवरी कब करें? दिन और समय लिखें "
+        "(जैसे 'कल शाम'), या सही पता भेजें।",
+        "hinglish": "Ye Dellivery hai, aapke[[ {brand}]] order ki delivery company. Hamara courier delivery "
+        "poori nahi kar paya, hum yahin ise theek karne mein madad kar sakte hain. Delivery kab karein? Din "
+        "aur time likhiye (jaise 'kal shaam'), ya sahi address bhejiye.",
+        "ta": "இது Dellivery, உங்கள்[[ {brand}]] ஆர்டரின் டெலிவரி நிறுவனம். எங்கள் கூரியரால் டெலிவரி செய்ய "
+        "முடியவில்லை; அதை இங்கேயே சரிசெய்ய உதவுகிறோம். எப்போது டெலிவரி செய்யலாம்? நாள், நேரம் "
+        "அனுப்புங்கள் (உதா: 'நாளை மாலை'), அல்லது சரியான முகவரியை அனுப்புங்கள்.",
+    },
+    # "I already paid": we can't see it, so the desk checks; the order is not switched and no link is sent.
+    "already_paid": {
+        "en": "Thanks for telling us. This order still shows cash on delivery[[ ({amount})]] on our side, "
+        "so I've asked our team to check your payment. They'll get back to you soon.[[ You can also call "
+        "{ops_contact}.]] Meanwhile, you can tell me a day and time for the delivery.",
+        "hi": "बताने के लिए धन्यवाद। हमारे सिस्टम में यह ऑर्डर अभी भी कैश ऑन डिलीवरी[[ ({amount})]] दिख रहा है, "
+        "इसलिए हमने अपनी टीम से आपका भुगतान जाँचने को कहा है। वे जल्द आपसे संपर्क करेंगे।[[ आप "
+        "{ops_contact} पर कॉल भी कर सकते हैं।]] तब तक आप डिलीवरी का दिन और समय बता सकते हैं।",
+        "hinglish": "Batane ke liye thank you. Hamare system mein ye order abhi bhi cash on delivery"
+        "[[ ({amount})]] dikh raha hai, isliye humne team ko aapka payment check karne ko kaha hai. Woh "
+        "jaldi aapse contact karenge.[[ Aap {ops_contact} par call bhi kar sakte hain.]] Tab tak aap "
+        "delivery ka din aur time bata sakte hain.",
+        "ta": "தெரிவித்ததற்கு நன்றி. எங்கள் சிஸ்டத்தில் இந்த ஆர்டர் இன்னும் கேஷ் ஆன் டெலிவரி[[ ({amount})]] "
+        "என்றே காட்டுகிறது, அதனால் நீங்கள் செலுத்தியதைச் சரிபார்க்க எங்கள் குழுவிடம் கூறியுள்ளோம். அவர்கள் "
+        "விரைவில் உங்களைத் தொடர்பு கொள்வார்கள்.[[ நீங்கள் {ops_contact} என்ற எண்ணையும் அழைக்கலாம்.]] "
+        "அதுவரை, டெலிவரிக்கான நாள், நேரத்தைச் சொல்லலாம்.",
     },
     "agent_joined": {
         "en": "A member of our delivery team has joined the chat.",

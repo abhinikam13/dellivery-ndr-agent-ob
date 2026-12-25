@@ -10,6 +10,7 @@ from __future__ import annotations
 
 import asyncio
 import logging
+import math
 from urllib.parse import urlparse
 
 from app import db
@@ -26,6 +27,10 @@ def _cursor_key(tenant: str) -> str:
     return f"poll_cursor:{tenant}"
 
 
+def _total_key(tenant: str) -> str:
+    return f"poll_total:{tenant}"
+
+
 def _webhook_key(tenant: str) -> str:
     return f"webhook_registered:{tenant}"
 
@@ -39,7 +44,8 @@ async def _ingest(ndr: dict, api_key: str, source: str) -> tuple[bool, str | Non
         return False, None
     awb = ndr["awb"]
     db.add_timeline(awb, "NDR_INGESTED", {"ndr_id": ndr["ndr_id"], "source": source,
-                                          "reason_code": ndr.get("reason_code"), "brand": ndr.get("brand")})
+                                          "reason_code": ndr.get("reason_code"), "brand": ndr.get("brand")},
+                    tenant=tenant)
     if not settings.auto_contact:
         return True, None
     if db.is_opted_out((ndr.get("customer") or {}).get("phone"), tenant):
@@ -70,13 +76,28 @@ async def poll_once(api_key: str) -> int:
     Returns the number of NDRs that were new. A failure to contact one customer is
     logged and does not stop the cycle; a TMS error ends the cycle, keeping the
     cursor at the page that failed.
+
+    The feed is offset-paginated over ``status=open`` while NDRs keep leaving it
+    (the bot itself resolves them), so later items shift onto pages already read.
+    When the feed's ``total`` shrank since the last cycle, the cursor backs up by
+    that many items' worth of pages first, so nothing is skipped until wrap-around.
     """
     tenant = db.register_tenant(api_key)
     client = get_client(api_key)
     page = int(db.kv_get(_cursor_key(tenant)) or 1)
+    last_total = db.kv_get(_total_key(tenant))
     new = 0
-    for _ in range(max(1, settings.poll_max_pages)):
+    for cycle_page in range(max(1, settings.poll_max_pages)):
         envelope = await client.list_ndrs_page("open", page, POLL_PER_PAGE, priority="low")
+        total = envelope.get("total")
+        if cycle_page == 0 and isinstance(total, int) and last_total and page > 1:
+            shrunk = int(last_total) - total
+            back = math.ceil(shrunk / POLL_PER_PAGE) if shrunk > 0 else 0
+            if back:
+                page = max(1, page - back)
+                envelope = await client.list_ndrs_page("open", page, POLL_PER_PAGE, priority="low")
+        if isinstance(envelope.get("total"), int):
+            db.kv_set(_total_key(tenant), str(envelope["total"]))
         for ndr in envelope.get("data") or []:
             try:
                 is_new, _ = await _ingest(ndr, api_key, "poll")

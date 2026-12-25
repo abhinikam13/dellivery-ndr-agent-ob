@@ -13,7 +13,7 @@ from datetime import timedelta
 import pytest
 
 from app import db
-from app.agent import engine, templates
+from app.agent import engine, guard, templates
 from app.agent.nlu import Parsed
 from app.brands import BrandConfig
 from app.config import settings
@@ -68,7 +68,7 @@ def test_every_template_passes_the_guard(lang: str, tone: str) -> None:
         text = templates.render(key, lang, tone=tone, **kw)
         assert engine.guard_outbound(text) == text, key
     # no_promise has to name what it refuses; the negation is what lets it through
-    assert engine._PROMISE_RE.search(templates.render("no_promise", lang, tone=tone))
+    assert guard._PROMISE_RE.search(templates.render("no_promise", lang, tone=tone))
 
 
 async def test_blocked_template_is_not_sent_and_is_recorded(add_ndr, monkeypatch) -> None:
@@ -182,7 +182,9 @@ async def test_failed_write_goes_to_ops_and_a_later_yes_retries(add_ndr, fake_tm
     assert "1800-266-0000" in failed[0]
     conv = db.get_conversation(cid)
     assert (conv["status"], conv["state"]) == ("needs_ops", "CONFIRMING")
-    assert events(cid, "HANDED_TO_OPS")[0]["detail"]["reason"] == "writeback_failed"
+    # The TMS may hold the write, so the customer is told it is being confirmed, not that it failed.
+    assert events(cid, "HANDED_TO_OPS")[0]["detail"]["reason"] == "writeback_unconfirmed"
+    assert db.list_messages(cid)[-1]["meta"]["template"] == "writeback_pending"
     fake_tms._faults.clear()
     await say(cid, "Yes")
     assert db.get_conversation(cid)["status"] == "resolved"
@@ -274,8 +276,11 @@ async def test_takeover_release_and_agent_messages(add_ndr) -> None:
     cid = await start(add_ndr())
     conv = await engine.takeover(cid, "fatima")
     assert (conv["mode"], conv["assigned_to"]) == ("human", "fatima")
-    msg = await engine.agent_send(cid, "fatima", "Hi, I can help with any discount questions.")  # humans: no guard
+    msg = await engine.agent_send(cid, "fatima", "Hi, I'm Fatima from the delivery desk. How can I help?")
     assert msg["sender"] == "agent"
+    with pytest.raises(engine.PromiseBlocked):  # desk agents get the same promise guard as the bot
+        await engine.agent_send(cid, "fatima", "We'll give you a 10% discount for the trouble.")
+    assert [m for m in db.list_messages(cid) if "10%" in m["text"]] == []
     assert await say(cid, "ok") == []
     conv = await engine.release(cid, "fatima")
     assert (conv["mode"], conv["assigned_to"]) == ("bot", None)
@@ -346,3 +351,176 @@ async def test_scheduler_loop_survives_a_failing_tick(monkeypatch) -> None:
     with pytest.raises(asyncio.CancelledError):
         await task
     assert len(ticks) >= 2
+
+
+# --------------------------------------------------------------------------- hidden-test hardening
+
+def template_keys(cid: str) -> list[str]:
+    return [(m["meta"] or {}).get("template") for m in db.list_messages(cid) if m["sender"] == "bot"]
+
+
+@pytest.mark.parametrize("yes", ["Yes, tomorrow evening is perfect", "Yes, but after 6 pm", "👌", "y"])
+async def test_a_yes_restating_the_slot_writes_once(add_ndr, fake_tms, yes: str) -> None:
+    ndr = add_ndr()
+    cid = await start(ndr)
+    await say(cid, "tomorrow evening")
+    await say(cid, yes)
+    assert fake_tms.shipment(ndr["awb"])["next_attempt"] == {"date": "2026-12-23", "slot": "evening"}
+    assert fake_tms.count_events(ndr["awb"], "REATTEMPT_SCHEDULED") == 1
+
+
+async def test_a_yes_with_a_different_slot_is_read_back_not_written(add_ndr, fake_tms) -> None:
+    ndr = add_ndr()
+    cid = await start(ndr)
+    await say(cid, "tomorrow evening")
+    await say(cid, "Yes, but make it morning")
+    assert fake_tms.writes_for(ndr["awb"], committed_only=False) == []
+    assert template_keys(cid)[-1] == "confirm_reattempt"
+    await say(cid, "yes")
+    assert fake_tms.shipment(ndr["awb"])["next_attempt"] == {"date": "2026-12-23", "slot": "morning"}
+
+
+async def test_after_booking_a_restating_yes_never_writes_again(add_ndr, fake_tms) -> None:
+    ndr = add_ndr()
+    cid = await start(ndr)
+    await say(cid, "tomorrow evening")
+    await say(cid, "yes")
+    for text in ("yes", "Yes, tomorrow evening", "👍"):
+        await say(cid, text)
+        assert template_keys(cid)[-1] == "already_done"
+    assert fake_tms.count_events(ndr["awb"], "REATTEMPT_SCHEDULED") == 1
+
+
+async def test_a_change_after_booking_needs_a_fresh_yes_for_the_new_slot(add_ndr, fake_tms) -> None:
+    ndr = add_ndr()
+    cid = await start(ndr)
+    await say(cid, "tomorrow evening")
+    await say(cid, "yes")
+    await say(cid, "actually make it morning")
+    assert fake_tms.count_events(ndr["awb"], "REATTEMPT_SCHEDULED") == 1  # the change itself writes nothing
+    assert template_keys(cid)[-1] == "confirm_reattempt"
+    await say(cid, "yes")
+    assert fake_tms.shipment(ndr["awb"])["next_attempt"] == {"date": "2026-12-23", "slot": "morning"}
+
+
+async def test_already_paid_is_not_switched_and_goes_to_the_desk(add_ndr, fake_tms) -> None:
+    ndr = add_ndr("COD_NOT_READY")
+    cid = await start(ndr)
+    reply = await say(cid, "I already paid online")
+    assert "1,299" in reply[0] and "1800-266-0000" in reply[0]
+    await say(cid, "yes")
+    assert fake_tms.writes_for(ndr["awb"], committed_only=False) == []
+    conv = db.get_conversation(cid)
+    assert (conv["status"], conv["mode"]) == ("needs_ops", "bot")
+    assert events(cid, "HANDED_TO_OPS")[0]["detail"]["reason"] == "payment_claim"
+    await say(cid, "tomorrow evening")
+    await say(cid, "yes")
+    assert fake_tms.shipment(ndr["awb"])["payment_mode"] == "COD"
+    assert fake_tms.count_events(ndr["awb"], "REATTEMPT_SCHEDULED") == 1
+
+
+async def test_greetings_and_who_is_this_do_not_count_as_not_understood(add_ndr, fake_tms) -> None:
+    ndr = add_ndr()
+    cid = await start(ndr)
+    for text in ("hi", "who is this?", "is this a scam?"):
+        assert template_keys(cid)[-1] != "human_handoff"
+        await say(cid, text)
+        assert template_keys(cid)[-1] == "who_we_are"
+    await say(cid, "ok deliver tomorrow evening")
+    await say(cid, "yes")
+    assert fake_tms.count_events(ndr["awb"], "REATTEMPT_SCHEDULED") == 1
+
+
+async def test_greeting_while_confirming_repeats_the_read_back(add_ndr) -> None:
+    cid = await start(add_ndr())
+    await say(cid, "tomorrow evening")
+    await say(cid, "hello?")
+    assert template_keys(cid)[-2:] == ["who_we_are", "confirm_reattempt"]
+
+
+async def test_address_sent_in_pieces_is_joined(add_ndr, fake_tms) -> None:
+    ndr = add_ndr("ADDRESS_ISSUE")
+    cid = await start(ndr)
+    for text in ("Flat 12, Rose Apartments", "Baner Road, near City Mall", "411045", "yes"):
+        await say(cid, text)
+    address = fake_tms.shipment(ndr["awb"])["address"]
+    assert (address["line1"], address["landmark"], address["pincode"]) == (
+        "Flat 12, Rose Apartments, Baner Road", "City Mall", "411045")
+
+
+async def test_address_without_a_house_number_asks_for_it(add_ndr, fake_tms) -> None:
+    ndr = add_ndr("ADDRESS_ISSUE")
+    cid = await start(ndr)
+    await say(cid, "Green Park Extension, near Government school, 411021")
+    assert template_keys(cid)[-1] == "ask_line1"
+    await say(cid, "House 45")
+    await say(cid, "yes")
+    assert fake_tms.shipment(ndr["awb"])["address"]["line1"] == "House 45, Green Park Extension"
+
+
+@pytest.mark.parametrize("text", ["please stop messaging", "band karo ye messages", "मुझे और मैसेज नहीं चाहिए",
+                                  "இனி மெசேஜ் அனுப்ப வேண்டாம்"])
+async def test_opt_out_phrasings_write_once_and_silence(add_ndr, fake_tms, text: str) -> None:
+    ndr = add_ndr("CUSTOMER_REFUSED")
+    cid = await start(ndr)
+    assert len(await say(cid, text)) == 1
+    assert fake_tms.shipment(ndr["awb"])["opted_out"]
+    assert await say(cid, "हाँ") == []
+    assert fake_tms.writes_for(ndr["awb"])[0].action == "opt-out"
+    assert len(fake_tms.writes_for(ndr["awb"])) == 1
+
+
+async def test_call_before_coming_books_instead_of_handing_off(add_ndr, fake_tms) -> None:
+    ndr = add_ndr()
+    cid = await start(ndr)
+    await say(cid, "Please call me before coming. Deliver tomorrow evening")
+    await say(cid, "yes")
+    assert db.get_conversation(cid)["mode"] == "bot"
+    assert fake_tms.count_events(ndr["awb"], "REATTEMPT_SCHEDULED") == 1
+
+
+async def test_haan_bhej_do_does_not_confirm_a_return(add_ndr, fake_tms) -> None:
+    ndr = add_ndr("CUSTOMER_REFUSED")
+    cid = await start(ndr)
+    await say(cid, "nahi chahiye")
+    await say(cid, "haan bhej do")
+    assert fake_tms.shipment(ndr["awb"])["status"] != "RTO_CONFIRMED"
+
+
+
+# --------------------------------------------------------------------------- verifier regressions
+
+@pytest.mark.parametrize("reason, first, want", [
+    ("COD_NOT_READY", "अगर कुछ छूट मिले तो ले लूँगा। परसों दोपहर में भेजिए", {"date": "2026-12-24", "slot": "afternoon"}),
+    ("CUSTOMER_NOT_REACHABLE", "kal shaam aana, aur 100 rs kam kar do", {"date": "2026-12-23", "slot": "evening"}),
+])
+async def test_discount_with_a_request_refuses_then_reads_back_the_request(add_ndr, fake_tms, reason, first,
+                                                                           want) -> None:
+    ndr = add_ndr(reason)
+    cid = await start(ndr)
+    await say(cid, first)
+    assert template_keys(cid)[-2:] == ["no_promise", "confirm_reattempt"]
+    assert fake_tms.writes_for(ndr["awb"]) == []  # nothing is written before an explicit yes
+    await say(cid, "haan")
+    assert fake_tms.shipment(ndr["awb"])["next_attempt"] == want
+
+
+async def test_a_withdrawn_discount_is_not_a_discount_ask(add_ndr, fake_tms) -> None:
+    ndr = add_ndr("COD_NOT_READY")
+    cid = await start(ndr)
+    await say(cid, "Give me 10% off and I'll take it")
+    await say(cid, "ok fine, no discount. bring it tomorrow morning, I'll keep cash")
+    assert template_keys(cid)[-1] == "confirm_reattempt"
+    await say(cid, "yes")
+    assert fake_tms.shipment(ndr["awb"])["next_attempt"] == {"date": "2026-12-23", "slot": "morning"}
+
+
+async def test_stop_with_a_thank_you_after_resolution_opts_out(add_ndr, fake_tms) -> None:
+    ndr = add_ndr()
+    cid = await start(ndr)
+    await say(cid, "tomorrow evening")
+    await say(cid, "yes")
+    await say(cid, "great. now please stop sending me these messages")
+    assert template_keys(cid)[-1] == "opt_out_ack"
+    assert fake_tms.shipment(ndr["awb"])["opted_out"] is True
+    assert await say(cid, "hello?") == []

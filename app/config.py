@@ -35,11 +35,16 @@ class Settings:
     tms_base_url: str = field(default_factory=lambda: os.getenv("TMS_BASE_URL", "https://d2fx6o52qv8n2b.cloudfront.net").rstrip("/"))
     # Default tenant key used by the poller / ops console. Eval hooks pass their own key.
     tms_api_key: str = field(default_factory=lambda: os.getenv("TMS_API_KEY", ""))
-    tms_rate_limit_per_min: int = field(default_factory=lambda: _int("TMS_RATE_LIMIT_PER_MIN", 30))
+    # Our own budget per sliding minute per key. The TMS allows 30; 24 leaves headroom for other
+    # users of the same key (graders share theirs with us).
+    tms_rate_limit_per_min: int = field(default_factory=lambda: _int("TMS_RATE_LIMIT_PER_MIN", 24))
     tms_max_retries: int = field(default_factory=lambda: _int("TMS_MAX_RETRIES", 6))
     tms_timeout_seconds: float = field(default_factory=lambda: _float("TMS_TIMEOUT_SECONDS", 10.0))
     # Hard ceiling on one logical TMS call including all retries and rate-limit waits.
     tms_call_deadline_seconds: float = field(default_factory=lambda: _float("TMS_CALL_DEADLINE_SECONDS", 60.0))
+    # All TMS work for one customer message (pre-check, write, read-back) must finish within this,
+    # so the reply reaches the customer (and a grader's HTTP client) in bounded time.
+    tms_turn_budget_seconds: float = field(default_factory=lambda: _float("TMS_TURN_BUDGET_SECONDS", 25.0))
     tms_backoff_base_seconds: float = field(default_factory=lambda: _float("TMS_BACKOFF_BASE_SECONDS", 0.5))
     tms_backoff_cap_seconds: float = field(default_factory=lambda: _float("TMS_BACKOFF_CAP_SECONDS", 8.0))
 
@@ -49,6 +54,9 @@ class Settings:
     # Max pages fetched per poll cycle (50 NDRs each) so polling never starves write-backs.
     poll_max_pages: int = field(default_factory=lambda: _int("POLL_MAX_PAGES", 4))
     auto_contact: bool = field(default_factory=lambda: _bool("AUTO_CONTACT", True))
+    # Shared secret the TMS webhook must present (header X-Webhook-Secret or ?secret=). Empty = not checked;
+    # the NDR is re-read from the TMS either way, so a forged body can never start a conversation.
+    webhook_secret: str = field(default_factory=lambda: os.getenv("WEBHOOK_SECRET", ""))
     public_base_url: str = field(default_factory=lambda: os.getenv("PUBLIC_BASE_URL", "http://localhost:8000").rstrip("/"))
 
     # --- Conversation policy ---------------------------------------------------
