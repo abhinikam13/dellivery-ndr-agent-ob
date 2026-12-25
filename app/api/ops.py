@@ -15,6 +15,7 @@ from __future__ import annotations
 
 import asyncio
 import dataclasses
+import hashlib
 import hmac
 import importlib
 import json
@@ -120,7 +121,7 @@ async def get_conversation(conversation_id: str, include_tms: bool = True) -> di
     conv = _conversation_or_404(conversation_id)
     ndr = _masked_ndr(conv)
     detail: dict[str, Any] = {
-        "conversation": {**conv, "suppressed": _suppressed(conv)},
+        "conversation": {**conv, "suppressed": _suppressed(conv), "optout": _optout_origin(conv)},
         "messages": db.list_messages(conversation_id),
         "ndr": ndr,
         # Every TMS key gets the same AWBs, so the shipment view is scoped to this conversation's tenant.
@@ -283,6 +284,10 @@ async def simulate(body: SimulateBody) -> dict[str, Any]:
     except client_mod.TMSError as exc:
         raise HTTPException(status_code=502, detail=f"TMS could not create a sandbox NDR: {exc.message}") from exc
 
+    # The sandbox gives every simulated NDR the same placeholder phone, so one STOP in a
+    # demo chat would silence every later simulated customer. Give each one its own
+    # (fake) number instead. Real and polled NDRs keep the TMS phone untouched.
+    ndr = {**ndr, "customer": {**(ndr.get("customer") or {}), "phone": _demo_phone(ndr["awb"])}}
     conversation_id = await ingest_mod.ingest_ndr(ndr, api_key, "sandbox")
     if conversation_id is None:
         existing = db.find_active_conversation(ndr["awb"], db.tenant_of(api_key))
@@ -380,6 +385,24 @@ def _suppressed(conv: dict[str, Any]) -> bool:
         return True
     ndr = db.get_ndr(conv["ndr_id"]) if conv.get("ndr_id") else None
     return db.is_opted_out((ndr or {}).get("phone"), conv["tenant"])
+
+
+def _demo_phone(awb: str) -> str:
+    """A stable fake 10-digit mobile number for a simulated NDR, derived from its AWB."""
+    digits = str(int(hashlib.sha256(awb.encode()).hexdigest(), 16))[:9]
+    return "6" + digits  # Indian mobile numbers start with 6-9; this is never dialled
+
+
+def _optout_origin(conv: dict[str, Any]) -> dict[str, Any] | None:
+    """Where the customer opted out, so the desk can tell "STOP here" from "STOP on another parcel".
+
+    Returns {"awb", "at", "here"} or None. No phone number is included.
+    """
+    ndr = db.get_ndr(conv["ndr_id"]) if conv.get("ndr_id") else None
+    row = db.get_optout((ndr or {}).get("phone"), conv["tenant"])
+    if row is None:
+        return None
+    return {"awb": row["awb"], "at": row["created_at"], "here": row["awb"] == conv["awb"]}
 
 
 def _conversation_or_404(conversation_id: str) -> dict[str, Any]:

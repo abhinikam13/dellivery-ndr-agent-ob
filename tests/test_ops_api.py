@@ -365,6 +365,35 @@ def test_simulate_creates_sandbox_ndr_and_returns_chat_url(client: TestClient, f
     assert ("ingest_ndr", "DLVSIM0001", "sandbox") in fakes.calls
 
 
+def test_simulate_gives_each_customer_their_own_demo_phone(client: TestClient, fakes) -> None:
+    # The sandbox returns the same placeholder phone for every simulated NDR. A STOP from
+    # that number elsewhere must not silence a freshly simulated customer.
+    db.add_optout("9167021521", "DLVOTHER1", TENANT)
+    body = client.post("/api/ops/simulate", json={"reason_code": "COD_NOT_READY"}).json()
+    phone = db.get_ndr_by_awb("DLVSIM0001", TENANT)["phone"]
+    assert phone == ops._demo_phone("DLVSIM0001") != "9167021521"
+    assert len(phone) == 10 and phone.isdigit()
+    assert not db.is_opted_out(phone, TENANT)
+    detail = client.get(f"/api/ops/conversations/{body['conversation_id']}?include_tms=false").json()
+    assert detail["conversation"]["suppressed"] is False
+    assert ops._demo_phone("DLVSIM0001") != ops._demo_phone("DLVSIM0002")
+
+
+def test_detail_says_where_the_customer_opted_out(client: TestClient) -> None:
+    first, second = seed("DLVOPT1"), seed("DLVOPT2")   # same customer phone, two parcels
+    untouched = seed("DLVOPT3", phone="9000000001")
+    db.add_optout("9167021521", "DLVOPT1", TENANT)
+
+    def optout(conv: dict) -> dict | None:
+        return client.get(f"/api/ops/conversations/{conv['id']}?include_tms=false").json()["conversation"]["optout"]
+
+    here, elsewhere = optout(first), optout(second)
+    assert here["awb"] == "DLVOPT1" and here["here"] is True and here["at"]
+    assert elsewhere["awb"] == "DLVOPT1" and elsewhere["here"] is False
+    assert optout(untouched) is None
+    assert "phone" not in here
+
+
 def test_simulate_starts_conversation_when_ingest_did_not(client: TestClient, fakes) -> None:
     fakes.behaviour["auto_contact"] = False
     body = client.post("/api/ops/simulate", json={"reason_code": "ADDRESS_ISSUE"}).json()

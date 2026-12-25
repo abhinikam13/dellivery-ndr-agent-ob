@@ -574,6 +574,14 @@ def is_opted_out(phone: str | None, tenant: str) -> bool:
     return bool(h and query_one("SELECT 1 AS x FROM optouts WHERE tenant=? AND phone_hash=?", (tenant, h)))
 
 
+def get_optout(phone: str | None, tenant: str) -> dict | None:
+    """Where and when this customer opted out: {"awb", "created_at"}, or None."""
+    h = phone_hash(phone)
+    if not h:
+        return None
+    return query_one("SELECT awb, created_at FROM optouts WHERE tenant=? AND phone_hash=?", (tenant, h))
+
+
 # ---------------------------------------------------------------------------
 # Key/value (poller cursors etc.)
 # ---------------------------------------------------------------------------

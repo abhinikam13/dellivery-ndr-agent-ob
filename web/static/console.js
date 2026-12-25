@@ -392,6 +392,11 @@
     const silenced = c.suppressed === true || c.status === "opted_out";
     takeover.disabled = silenced && !human;  // a person who already has the chat can still hand it back
     $("#optout-banner").hidden = !silenced;
+    // Say where the STOP came from: this chat, or another parcel of the same customer.
+    const oo = c.optout;
+    $("#optout-banner").textContent = !oo || oo.here
+      ? `Customer opted out (STOP)${oo ? ` on ${fmtDateTime(oo.at)}` : ""}. No messages or calls may be sent.`
+      : `Customer opted out on another parcel, AWB ${oo.awb} (${fmtDateTime(oo.at)}).${c.outcome === "suppressed" ? " No greeting was sent for this one." : ""} No messages or calls may be sent.`;
     const call = $("#btn-call");
     call.hidden = !state.config.voice_enabled;
     call.disabled = silenced;
