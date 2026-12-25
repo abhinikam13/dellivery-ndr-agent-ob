@@ -7,3 +7,6 @@ data/*.db-*
 .env
 eval/results/
 *.log
+
+# Personal learning / interview notes (kept local)
+docs/design-decisions.md

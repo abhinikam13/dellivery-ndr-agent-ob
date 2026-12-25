@@ -39,9 +39,7 @@ can take over any conversation.
 | **Bonus** Replies in Devanagari and Tamil script, pincode serviceability check, outbound voice call (Twilio) | templates, `check_pincode`, [app/voice.py](app/voice.py) |
 
 See [ARCHITECTURE.md](ARCHITECTURE.md) for the design, the state machine and the
-module contracts. [docs/design-decisions.md](docs/design-decisions.md) explains
-the 14 key decisions (idempotency, confirm-before-write, turn budget, safety,
-testing) with the options considered and the trade-offs.
+module contracts.
 
 ## How it works (one shipment)
 

@@ -62,9 +62,6 @@ next run.
 
 ## 3. Key design decisions
 
-The full reasoning for each decision (options considered, trade-offs,
-evidence) is in [docs/design-decisions.md](docs/design-decisions.md).
-
 | Decision | Why |
 |---|---|
 | **The rules decide. The LLM only parses.** Every sentence the customer sees comes from `templates.py`. Every write comes from the state machine in `engine.py`. | A brand cannot be promised a refund or discount by a model that went off-script, because the model never writes customer text. Replies are deterministic, testable and cheap. |
