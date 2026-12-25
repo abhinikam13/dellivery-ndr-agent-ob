@@ -58,8 +58,9 @@ class FakeClient:
         self.behaviour = behaviour
         self.calls: list[tuple] = []
 
-    async def get_shipment(self, awb: str) -> dict:
+    async def get_shipment(self, awb: str, *, priority: str = "high") -> dict:
         self.calls.append(("get_shipment", awb))
+        self.behaviour.setdefault("shipment_priorities", []).append(priority)
         outcome = self.behaviour.get("shipment")
         if isinstance(outcome, Exception):
             raise outcome
@@ -68,6 +69,13 @@ class FakeClient:
     async def create_sandbox_ndr(self, reason_code: str, language: str, customer_name: str) -> dict:
         self.calls.append(("create_sandbox_ndr", reason_code, language, customer_name))
         return make_ndr("DLVSIM0001", reason=reason_code, name=customer_name)
+
+    async def check_pincode(self, pincode: str) -> dict:
+        self.calls.append(("check_pincode", pincode))
+        outcome = self.behaviour.get("pincode")
+        if isinstance(outcome, Exception):
+            raise outcome
+        return outcome or {"pincode": pincode, "valid": True, "serviceable": pincode != "560001"}
 
 
 @pytest.fixture
@@ -252,7 +260,39 @@ def test_detail_masks_phone_and_includes_live_tms(client: TestClient, fakes) -> 
     # the live lookup is cached briefly so console refreshes do not burn TMS rate limit
     client.get(f"/api/ops/conversations/{conv['id']}")
     assert fakes.clients[API_KEY].calls == [("get_shipment", "DLVD1")]
+    # ...and it runs at low priority, leaving the reserved budget to customer write-backs
+    assert fakes.behaviour["shipment_priorities"] == ["low"]
     assert "tms" not in client.get(f"/api/ops/conversations/{conv['id']}?include_tms=false").json()
+
+
+def test_cached_tms_lookup_is_dropped_when_the_ledger_changes(client: TestClient, fakes) -> None:
+    """A write by the bot or the customer (e.g. STOP) must show at once, not after the cache expires."""
+    conv = seed("DLVC1")
+    url = f"/api/ops/conversations/{conv['id']}"
+    assert client.get(url).json()["tms"]["status"] == "NDR"
+    client.get(url)  # cached
+    calls = fakes.clients[API_KEY].calls
+    assert calls == [("get_shipment", "DLVC1")]
+
+    db.upsert_writeback("ndr:t:DLVC1:opt_out", awb="DLVC1", tenant=TENANT, conversation_id=conv["id"],
+                        action="opt_out", payload={}, status="pending")
+    fakes.behaviour["shipment"] = {"awb": "DLVC1", "status": "NDR", "opted_out": True, "timeline": []}
+    assert client.get(url).json()["tms"]["opted_out"] is True
+    assert len(calls) == 2
+
+    # the same row moving to succeeded is a change too
+    db.upsert_writeback("ndr:t:DLVC1:opt_out", awb="DLVC1", tenant=TENANT, conversation_id=conv["id"],
+                        action="opt_out", payload={}, status="succeeded")
+    client.get(url)
+    assert len(calls) == 3
+    client.get(url)  # nothing changed since: served from the cache
+    assert len(calls) == 3
+
+    # another tenant's ledger for the same AWB does not touch this tenant's entry
+    db.upsert_writeback("other-tenant", awb="DLVC1", tenant="someone-else", conversation_id=None,
+                        action="rto", payload={}, status="succeeded")
+    client.get(url)
+    assert len(calls) == 3
 
 
 @pytest.mark.parametrize(("error", "expected"), [
@@ -308,6 +348,39 @@ def test_takeover_message_release_flow(client: TestClient, fakes) -> None:
 
     assert [c[0] for c in fakes.calls] == ["agent_send", "takeover", "agent_send", "release"]
     assert fakes.calls[1] == ("takeover", conv["id"], "fatima")
+
+
+def test_takeover_refused_when_the_customer_opted_out(client: TestClient, fakes) -> None:
+    stopped = seed("DLVH2")
+    db.update_conversation(stopped["id"], status="opted_out", state="CLOSED", outcome="opt_out")
+    elsewhere = seed("DLVH3")              # same phone: STOP on another parcel silences this one too
+    db.add_optout("9167021521", "DLVH2", TENANT)
+
+    for conv in (stopped, elsewhere):
+        refused = client.post(f"/api/ops/conversations/{conv['id']}/takeover", json={"agent": "fatima"})
+        assert refused.status_code == 409 and "opted out" in refused.json()["detail"]
+    assert [c for c in fakes.calls if c[0] == "takeover"] == []
+
+    # handing a conversation back is still allowed
+    db.update_conversation(elsewhere["id"], mode="human", assigned_to="fatima")
+    assert client.post(f"/api/ops/conversations/{elsewhere['id']}/release", json={"agent": "fatima"}).status_code == 200
+
+
+def test_pincode_check(client: TestClient, fakes) -> None:
+    conv = seed("DLVP1")
+    url = f"/api/ops/conversations/{conv['id']}/pincodes"
+    assert client.get(f"{url}/560038").json() == {"pincode": "560038", "valid": True, "serviceable": True}
+    assert client.get(f"{url}/560001").json() == {"pincode": "560001", "valid": True, "serviceable": False}
+    assert client.get(f"{url}/56001").status_code == 422
+    assert client.get(f"{url}/abcdef").status_code == 422
+    assert client.get("/api/ops/conversations/nope/pincodes/560038").status_code == 404
+
+    fakes.behaviour["pincode"] = FakeTMSNotFound("unknown pincode", status=404)
+    assert client.get(f"{url}/123456").json() == {"pincode": "123456", "valid": False, "serviceable": False}
+    fakes.behaviour["pincode"] = FakeTMSUnavailable("gave up after retries")
+    failed = client.get(f"{url}/123457")
+    assert failed.status_code == 502 and "gave up" in failed.json()["detail"]
+    assert ("check_pincode", "560038") in fakes.clients[API_KEY].calls
 
 
 def test_body_validation(client: TestClient, fakes) -> None:

@@ -8,6 +8,7 @@
   --out: #d9fdd3;
   --text: #111b21;
   --meta: #667781;
+  --meta-out: #4f5f68;   /* timestamps on the green bubble: AA contrast */
   --tick-read: #34b7f1;
   --link: #027eb5;
   --composer: #f0f2f5;
@@ -30,6 +31,7 @@
     --out: #005c4b;
     --text: #e9edef;
     --meta: #8696a0;
+    --meta-out: #c2d6d1;
     --link: #53bdeb;
     --composer: #202c33;
     --input: #2a3942;
@@ -94,6 +96,7 @@ body { font: 15px/1.4 var(--font); color: var(--text); background: var(--wall); 
   float: right; display: inline-flex; align-items: center; gap: 3px;
   margin: 6px 0 -4px 10px; font-size: 11px; color: var(--meta); white-space: nowrap;
 }
+.msg.out .meta, .msg.out .tick:not(.read) { color: var(--meta-out); }
 .msg .who { display: block; font-size: 12.5px; font-weight: 600; color: var(--send); margin-bottom: 1px; }
 .tick { width: 16px; height: 11px; color: var(--meta); }
 .tick.read { color: var(--tick-read); }
@@ -124,6 +127,7 @@ body { font: 15px/1.4 var(--font); color: var(--text); background: var(--wall); 
   background: var(--input); color: var(--text); font: inherit;
 }
 .composer textarea::placeholder { color: var(--meta); }
+.composer textarea:disabled { opacity: .7; cursor: not-allowed; }
 .composer button {
   width: 44px; height: 44px; flex: none; border: 0; border-radius: 50%; cursor: pointer;
   display: grid; place-items: center; background: var(--send); color: #fff;

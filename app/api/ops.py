@@ -20,6 +20,7 @@ import hmac
 import importlib
 import json
 import logging
+import re
 import time
 from types import ModuleType
 from typing import Any, AsyncIterator, Literal
@@ -48,7 +49,9 @@ TMS_CACHE_TTL_SECONDS = 15.0
 STREAM_CHECK_SECONDS = 2.0
 STREAM_HEARTBEAT_SECONDS = 15.0
 
-_shipment_cache: dict[tuple[str, str], tuple[float, dict[str, Any]]] = {}
+# (tenant, awb) -> (fetched at, write-back ledger marker, shipment). A change in the ledger
+# (any write by the bot, the customer's STOP or the desk) makes the entry stale at once.
+_shipment_cache: dict[tuple[str, str], tuple[float, str, dict[str, Any]]] = {}
 
 
 def require_ops_token(request: Request) -> None:
@@ -157,8 +160,13 @@ async def get_timeline(awb: str, tenant: str | None = Query(default=None, max_le
 
 @router.post("/conversations/{conversation_id}/takeover")
 async def takeover(conversation_id: str, body: AgentBody) -> dict[str, Any]:
-    """A human agent takes the conversation; the bot goes silent."""
-    _conversation_or_404(conversation_id)
+    """A human agent takes the conversation; the bot goes silent.
+
+    409 when the customer opted out: nobody may message them, so there is nothing to take over.
+    """
+    conv = _conversation_or_404(conversation_id)
+    if _suppressed(conv):
+        raise HTTPException(status_code=409, detail="the customer opted out: no calls or messages")
     return await _call_engine("takeover", conversation_id, body.agent)
 
 
@@ -224,6 +232,32 @@ async def call_customer(conversation_id: str, body: AgentBody) -> dict[str, Any]
     if reason in ("disabled", "not_configured"):
         raise HTTPException(status_code=503, detail=_VOICE_REASONS[reason])
     return {**result, "message": _VOICE_REASONS.get(reason, f"the call was not placed ({reason})")}
+
+
+@router.get("/conversations/{conversation_id}/pincodes/{pincode}")
+async def check_pincode(conversation_id: str, pincode: str) -> dict[str, Any]:
+    """Ask the TMS whether a pincode exists and is serviceable, before the desk writes an address.
+
+    Returns ``{"pincode", "valid", "serviceable"}``. 422 for anything but 6 digits; 502/504 when
+    the TMS cannot answer (the console then lets the write itself decide).
+    """
+    conv = _conversation_or_404(conversation_id)
+    if not re.fullmatch(r"\d{6}", pincode):
+        raise HTTPException(status_code=422, detail="pincode must be exactly 6 digits")
+    api_key = db.api_key_for_tenant(conv["tenant"])
+    if not api_key:
+        raise HTTPException(status_code=503, detail="no TMS API key is registered for this conversation's tenant")
+    client_mod = _tms_client()
+    try:
+        data = await asyncio.wait_for(client_mod.get_client(api_key).check_pincode(pincode),
+                                      timeout=TMS_LOOKUP_TIMEOUT_SECONDS)
+    except client_mod.TMSNotFound:
+        return {"pincode": pincode, "valid": False, "serviceable": False}
+    except client_mod.TMSError as exc:
+        raise HTTPException(status_code=502, detail=f"TMS could not check the pincode: {exc.message}") from exc
+    except asyncio.TimeoutError as exc:
+        raise HTTPException(status_code=504, detail="TMS did not answer in time") from exc
+    return {"pincode": pincode, "valid": bool(data.get("valid")), "serviceable": bool(data.get("serviceable"))}
 
 
 _VOICE_REASONS = {
@@ -455,17 +489,21 @@ def _masked_ndr(conv: dict[str, Any]) -> dict[str, Any] | None:
 async def _live_shipment(conv: dict[str, Any]) -> dict[str, Any]:
     """GET /v1/shipments/{awb} from the TMS, or ``{"error": ...}`` when that is not possible."""
     cache_key = (conv["tenant"], conv["awb"])
+    marker = _writeback_marker(conv["tenant"], conv["awb"])
     cached = _shipment_cache.get(cache_key)
-    if cached is not None and time.monotonic() - cached[0] < TMS_CACHE_TTL_SECONDS:
-        return cached[1]
+    if cached is not None and time.monotonic() - cached[0] < TMS_CACHE_TTL_SECONDS and cached[1] == marker:
+        return cached[2]
 
     api_key = db.api_key_for_tenant(conv["tenant"])
     if not api_key:
         return {"error": "no TMS API key is registered for this conversation's tenant"}
     client_mod = _tms_client()
     try:
-        shipment = await asyncio.wait_for(client_mod.get_client(api_key).get_shipment(conv["awb"]),
-                                          timeout=TMS_LOOKUP_TIMEOUT_SECONDS)
+        # Low priority: a desk agent browsing conversations must never starve the bot's
+        # write-backs, which share this tenant's TMS rate limit (graders' keys included).
+        shipment = await asyncio.wait_for(
+            client_mod.get_client(api_key).get_shipment(conv["awb"], priority="low"),
+            timeout=TMS_LOOKUP_TIMEOUT_SECONDS)
     except client_mod.TMSNotFound:
         return {"error": "shipment not found in the TMS"}
     except client_mod.TMSError as exc:
@@ -473,8 +511,17 @@ async def _live_shipment(conv: dict[str, Any]) -> dict[str, Any]:
         return {"error": f"TMS unavailable: {exc.message}"}
     except asyncio.TimeoutError:
         return {"error": "TMS did not answer in time"}
-    _shipment_cache[cache_key] = (time.monotonic(), shipment)
+    _shipment_cache[cache_key] = (time.monotonic(), marker, shipment)
     return shipment
+
+
+def _writeback_marker(tenant: str, awb: str) -> str:
+    """Fingerprint of this shipment's write-back ledger; it changes with every write or status change."""
+    row = db.query_one(
+        "SELECT COUNT(*) AS n, MAX(updated_at) AS u, GROUP_CONCAT(status) AS s FROM writebacks WHERE awb=? AND tenant=?",
+        (awb, tenant),
+    ) or {}
+    return f"{row.get('n') or 0}|{row.get('u') or ''}|{row.get('s') or ''}"
 
 
 def _count_conversations(*, status: str | None, mode: str | None, brand: str | None, reason_code: str | None,

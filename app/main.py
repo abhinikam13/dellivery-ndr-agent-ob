@@ -111,6 +111,14 @@ def create_app() -> FastAPI:
     async def index() -> RedirectResponse:
         return RedirectResponse("/console")
 
+    @app.get("/favicon.ico", include_in_schema=False)
+    async def favicon() -> Response:
+        # Browsers ask for /favicon.ico on their own; answer with the SVG logo instead of a 404.
+        icon = STATIC_DIR / "favicon.svg"
+        if not icon.is_file():
+            return Response(status_code=204)
+        return FileResponse(icon, media_type="image/svg+xml", headers={"Cache-Control": "public, max-age=86400"})
+
     @app.get("/console", include_in_schema=False)
     async def console() -> Response:
         return _page(WEB_DIR / "console.html")

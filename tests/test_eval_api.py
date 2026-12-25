@@ -425,6 +425,8 @@ def test_app_pages_and_health(api) -> None:
     assert api.get("/healthz").json() == {"ok": True}
     assert api.get("/", follow_redirects=False).headers["location"] == "/console"
     assert api.get("/api/chat/conv_missing/messages").status_code == 404
+    icon = api.get("/favicon.ico")  # browsers request it on every page; a 404 shows up in DevTools
+    assert icon.status_code == 200 and icon.headers["content-type"].startswith("image/svg+xml")
 
 
 def test_rejected_tms_key_is_passed_through(api, add_ndr, fake_tms) -> None:

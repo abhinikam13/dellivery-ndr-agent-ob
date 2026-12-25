@@ -5,6 +5,7 @@
   <meta name="viewport" content="width=device-width, initial-scale=1">
   <meta name="color-scheme" content="light dark">
   <title>NDR Desk · Dellivery</title>
+  <link rel="icon" href="/static/favicon.svg" type="image/svg+xml">
   <link rel="stylesheet" href="/static/console.css">
   <script src="/static/console.js" defer></script>
 </head>
@@ -16,31 +17,30 @@
       <span class="logo" aria-hidden="true">D</span>
       <div>
         <h1>NDR Desk</h1>
-        <p class="subtle">Dellivery rescue agent</p>
+        <p class="subtle">AI agent that rescues failed COD deliveries</p>
       </div>
     </div>
 
     <section class="kpis" aria-label="Pilot KPIs">
-      <div class="kpi"><span class="kpi-label">Contacted</span><span class="kpi-value" id="kpi-contacted">–</span></div>
+      <div class="kpi" title="Customers the agent has messaged"><span class="kpi-label">Contacted</span><span class="kpi-value" id="kpi-contacted">–</span></div>
       <div class="kpi" title="Rescued, returned, opted out or closed politely without the desk (restarted conversations are not counted)"><span class="kpi-label">Resolved</span><span class="kpi-value" id="kpi-resolved">–</span></div>
-      <div class="kpi kpi-hero"><span class="kpi-label">Rescued</span><span class="kpi-value" id="kpi-rescued">–</span><span class="kpi-sub" id="kpi-rescued-sub"></span></div>
-      <div class="kpi"><span class="kpi-label">Median to resolve</span><span class="kpi-value" id="kpi-ttr">–</span><span class="kpi-sub" id="kpi-ttr-sub"></span></div>
-      <div class="kpi"><span class="kpi-label">₹ per rescued</span><span class="kpi-value" id="kpi-cost">–</span><span class="kpi-sub" id="kpi-cost-sub"></span></div>
-      <button class="kpi kpi-action" type="button" id="kpi-needs-ops" data-filter-status="needs_ops" title="Show conversations waiting for the desk">
+      <div class="kpi kpi-hero" id="kpi-rescued-tile" title="Shipments saved from return-to-origin: a re-attempt, new address or prepaid switch confirmed in the TMS"><span class="kpi-label">Rescued shipments</span><span class="kpi-value" id="kpi-rescued">–</span><span class="kpi-sub" id="kpi-rescued-sub"></span></div>
+      <div class="kpi" title="Median time from first message to a resolved outcome"><span class="kpi-label">Resolve time</span><span class="kpi-value" id="kpi-ttr">–</span><span class="kpi-sub" id="kpi-ttr-sub"></span></div>
+      <div class="kpi" title="LLM and messaging cost per rescued shipment"><span class="kpi-label">₹ / rescue</span><span class="kpi-value" id="kpi-cost">–</span><span class="kpi-sub" id="kpi-cost-sub"></span></div>
+      <button class="kpi kpi-action" type="button" id="kpi-needs-ops" data-filter-status="needs_ops" title="Show conversations the bot handed to the desk">
         <span class="kpi-label">Needs ops</span><span class="kpi-value" id="kpi-needs">–</span>
       </button>
-      <button class="kpi kpi-action" type="button" id="kpi-human-active" data-filter-mode="human" title="Show conversations handled by a person">
-        <span class="kpi-label">Human active</span><span class="kpi-value" id="kpi-human">–</span>
+      <button class="kpi kpi-action" type="button" id="kpi-human-active" data-filter-mode="human" title="Show open conversations the bot has handed to people (waiting for an agent or taken over)">
+        <span class="kpi-label">With desk</span><span class="kpi-value" id="kpi-human">–</span>
       </button>
     </section>
 
     <div class="top-actions">
       <span class="live" id="live-indicator" role="status"><span class="dot" aria-hidden="true"></span><span id="live-text">Connecting…</span></span>
-      <label class="agent-name">
+      <label class="agent-name" title="Your name is recorded on every action you take">
         <span class="visually-hidden">Your name (recorded on every action)</span>
         <input id="agent-name" type="text" autocomplete="name" placeholder="Your name" maxlength="64">
       </label>
-      <button type="button" class="btn" id="btn-poll">Poll TMS now</button>
       <button type="button" class="btn btn-primary" id="btn-simulate">Simulate NDR</button>
     </div>
   </header>
@@ -124,7 +124,10 @@
         </div>
         <div class="filter-foot">
           <span class="subtle" id="list-count" aria-live="polite"></span>
-          <button type="reset" class="btn btn-link">Clear filters</button>
+          <span class="filter-foot-actions">
+            <button type="reset" class="btn btn-link">Clear filters</button>
+            <button type="button" class="btn btn-link" id="btn-poll" title="Fetch new failed deliveries from the TMS now">Pull NDRs from TMS</button>
+          </span>
         </div>
       </form>
       <ul class="conv-list" id="conv-list" aria-label="Conversation list"></ul>
@@ -133,9 +136,13 @@
 
     <!-- Center: conversation -->
     <section class="pane chat-pane" id="chat-pane" aria-label="Conversation" tabindex="-1">
-      <div class="empty-state" id="chat-empty">
-        <p class="empty-title">Pick a conversation</p>
-        <p class="subtle">Live conversations appear on the left as NDRs come in. Use <strong>Simulate NDR</strong> to create one in the sandbox.</p>
+      <div class="empty-state intro" id="chat-empty">
+        <p class="empty-title">See a rescue in three steps</p>
+        <ol class="steps">
+          <li><strong>Simulate NDR</strong> (top right). A failed delivery is created in the TMS sandbox and the customer's chat opens in a new tab.</li>
+          <li><strong>Reply as the customer</strong> in English, Hinglish, Hindi or Tamil, for example “kal shaam ko bhej do”.</li>
+          <li><strong>Watch it here.</strong> The agent confirms, writes the fix to the TMS and logs it. Or pick any conversation on the left.</li>
+        </ol>
       </div>
 
       <div class="chat" id="chat" hidden>
@@ -176,9 +183,14 @@
     <aside class="pane ship-pane" id="ship-pane" aria-label="Shipment">
       <div class="empty-state" id="ship-empty"><p class="subtle">Shipment details appear here.</p></div>
       <div id="ship" hidden>
+        <section class="card outcome" id="outcome-card" aria-label="Latest write to the TMS" aria-live="polite" hidden></section>
         <section class="card">
           <h3>NDR</h3>
           <dl class="facts" id="ndr-facts"></dl>
+        </section>
+        <section class="card">
+          <h3>Write-back ledger</h3>
+          <div id="wb-body"></div>
         </section>
         <section class="card">
           <div class="card-head">
@@ -188,11 +200,10 @@
           <div id="tms-body"></div>
         </section>
         <section class="card">
-          <h3>Write-back ledger</h3>
-          <div id="wb-body"></div>
-        </section>
-        <section class="card">
-          <h3>Our timeline</h3>
+          <div class="card-head">
+            <h3>Our timeline</h3>
+            <button type="button" class="btn btn-link" id="timeline-toggle" aria-controls="timeline" hidden></button>
+          </div>
           <ol class="timeline" id="timeline"></ol>
         </section>
       </div>

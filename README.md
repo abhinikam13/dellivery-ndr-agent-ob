@@ -141,10 +141,23 @@ docker run -p 8000:8000 -e TMS_API_KEY=tms_... -e EVAL_HOOKS_ENABLED=true ndr-ag
 ```
 
 To deploy on Render: **New → Blueprint**, point it at this repo, and set
-`TMS_API_KEY` (and optionally `ANTHROPIC_API_KEY`). `render.yaml` turns on the
-eval hooks and mounts a disk for the SQLite database. Any container host
-(Railway, Fly.io, Cloud Run) works the same way: run one container and expose
-`$PORT`.
+`TMS_API_KEY` (and optionally `ANTHROPIC_API_KEY`). `render.yaml` uses the
+**free plan** and turns on the eval hooks. Any container host (Railway,
+Fly.io, Cloud Run) works the same way: run one container and expose `$PORT`.
+
+What the free plan means:
+
+* **The database resets on every redeploy or restart.** The SQLite file
+  lives on the container's own disk, so console history and metrics start
+  empty again. Nothing that matters for correctness is lost: shipment state
+  lives in the TMS, and idempotency keys are derived from the outcome, so a
+  reset can never cause a double booking.
+* **The service sleeps after about 15 minutes without traffic**, and the first
+  request after that can take up to a minute. Open
+  `https://<your-service>.onrender.com/healthz` shortly before a demo or a
+  grading run to wake it up.
+* For a real pilot, switch to `plan: starter` and add a persistent disk at
+  `/var/data`, which keeps the database across restarts.
 
 ## Safety guarantees
 

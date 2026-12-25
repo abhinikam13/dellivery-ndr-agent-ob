@@ -13,7 +13,10 @@
   const MAX_PAGE = 500;
   const POLL_FALLBACK_MS = 5000;
   const SSE_MAX_ERRORS = 3;
+  const SSE_RETRY_MS = 10000;   // while polling, try to get the live stream back this often
   const WAITING_LATE_MIN = 15;
+  const DEFAULT_AGENT = "Desk agent";
+  const OPEN_STATUSES = new Set(["active", "needs_ops"]);
 
   const REASONS = {
     CUSTOMER_NOT_REACHABLE: "Not reachable",
@@ -35,6 +38,44 @@
   const ACTION_LABELS = {
     reattempt: "Re-attempt", address: "Address", payment_mode: "Prepaid", rto: "RTO", opt_out: "Opt-out",
   };
+  /** What a successful write did, in words (outcome card and chat markers). */
+  const WRITE_LABELS = {
+    reattempt: "Re-attempt booked", address: "Address updated", payment_mode: "Switched to prepaid",
+    rto: "Return to seller confirmed", opt_out: "Opt-out recorded",
+  };
+  const RESCUE_ACTIONS = new Set(["reattempt", "address", "payment_mode"]);
+  const RTO_COST_INR = 175;  // midpoint of the ₹150–200 a brand pays per return (same as app/metrics.py)
+  const STATE_LABELS = {
+    GREETED: "Waiting for reply", COLLECTING: "Collecting details", CONFIRMING: "Awaiting customer's YES",
+    DONE: "Done", CLOSED: "Closed",
+  };
+  const TMS_STATUS_LABELS = {
+    NDR: "Delivery failed (NDR open)", REATTEMPT_SCHEDULED: "Re-attempt scheduled",
+    RTO_CONFIRMED: "Returning to seller (RTO)", DELIVERED: "Delivered",
+  };
+  const TMS_EVENT_LABELS = {
+    DELIVERY_FAILED: "Delivery failed", NDR: "Delivery failed", REATTEMPT_SCHEDULED: "Re-attempt scheduled",
+    RTO_CONFIRMED: "Return to seller confirmed (RTO)", ADDRESS_UPDATED: "Address updated",
+    PAYMENT_MODE_CHANGED: "Switched to prepaid", OPTED_OUT: "Customer opted out",
+  };
+  const PAYMENT_LABELS = {
+    COD: "Cash on delivery", PREPAID: "Prepaid", PREPAID_PENDING: "Prepaid · payment pending",
+    PREPAID_PAID: "Prepaid · paid",
+  };
+  const EVENT_LABELS = {
+    NDR_INGESTED: "NDR received from the TMS", CONVERSATION_STARTED: "Conversation started",
+    INTENT_DETECTED: "Customer's intent understood", CONFIRMATION_REQUESTED: "Asked the customer to confirm",
+    PINCODE_CHECKED: "Pincode checked", WRITEBACK_REQUESTED: "Writing to the TMS",
+    WRITEBACK_SUCCEEDED: "Written to the TMS", WRITEBACK_REJECTED: "TMS rejected the write",
+    WRITEBACK_FAILED: "TMS write failed", REATTEMPT_SCHEDULED: "Re-attempt scheduled",
+    RTO_CONFIRMED: "Return to seller confirmed (RTO)", HANDED_TO_OPS: "Handed to the desk",
+    HUMAN_TAKEOVER: "Agent took over", HUMAN_RELEASED: "Handed back to the bot", REMINDER_SENT: "Reminder sent",
+    CONVERSATION_CLOSED: "Conversation closed", OPTED_OUT: "Customer opted out (STOP)",
+  };
+  /** Events already visible as chat bubbles: hidden from "Our timeline" unless asked for. */
+  const CHATTY_EVENTS = new Set(["MESSAGE_SENT", "MESSAGE_RECEIVED"]);
+  const QUIET_DETAIL_KEYS = new Set(["message_id", "chars", "template", "language", "confidence", "source"]);
+  const DEMO_NAMES = ["Asha Verma", "Rahul Mehta", "Kavya Iyer", "Imran Khan", "Meena Sundaram", "Arjun Nair"];
   const SLOTS = { morning: "Morning", afternoon: "Afternoon", evening: "Evening" };
   const GOOD_EVENTS = new Set(["WRITEBACK_SUCCEEDED", "REATTEMPT_SCHEDULED", "ADDRESS_UPDATED",
     "PAYMENT_MODE_CHANGED", "RTO_CONFIRMED", "OPTED_OUT"]);
@@ -54,11 +95,14 @@
     selectedId: null,
     detail: null,      // last GET /conversations/{id}
     tms: null,         // last live TMS shipment (kept across background refreshes)
+    tmsSig: "",        // write-back ledger fingerprint when `tms` was fetched; a change means reload it
+    showAllEvents: false,
     offset: 0,
     refreshTimer: null,
     pollTimer: null,
     source: null,
     sseErrors: 0,
+    sseStartedAt: 0,
     detailSeq: 0,      // increments per detail request; stale answers are dropped
     config: { voice_enabled: false },  // GET /api/ops/config (feature flags, no secrets)
   };
@@ -118,6 +162,7 @@
 
   function fmtMinutes(m) {
     if (m === null || m === undefined) return "–";
+    if (m < 1) return "<1 min";
     if (m < 60) return `${Math.round(m)} min`;
     const h = Math.floor(m / 60);
     return `${h}h ${Math.round(m - h * 60)}m`;
@@ -128,12 +173,39 @@
   }
 
   function humanize(type) {
-    return String(type || "").toLowerCase().replace(/_/g, " ").replace(/^./, (c) => c.toUpperCase());
+    return String(type || "").toLowerCase().replace(/_/g, " ").replace(/^./, (c) => c.toUpperCase())
+      .replace(/\b(ndr|tms|rto|awb|cod)\b/gi, (s) => s.toUpperCase());
+  }
+
+  function tmsStatusLabel(status) {
+    return TMS_STATUS_LABELS[status] || humanize(status);
+  }
+
+  /** TMS status for the outcome card. After a successful address or prepaid fix the
+   *  shipment stays "NDR" until the courier's next run, which is expected, not a failure. */
+  function outcomeTmsLabel(status, writeback, kind) {
+    if (status === "NDR" && kind === "ok" && (writeback.action === "address" || writeback.action === "payment_mode")) {
+      return "Ready for the courier's next delivery attempt";
+    }
+    return tmsStatusLabel(status);
+  }
+
+  function paymentLabel(mode) {
+    return mode ? (PAYMENT_LABELS[String(mode).toUpperCase()] || humanize(mode)) : "–";
   }
 
   function shortKey(key) {
     if (!key) return "";
-    return key.length <= 22 ? key : `${key.slice(0, 10)}…${key.slice(-8)}`;
+    return key.length <= 12 ? key : `…${key.slice(-10)}`;
+  }
+
+  /** Fingerprint of the write-back ledger: when it changes, the live TMS view is out of date. */
+  function writebackSig(rows) {
+    return (rows || []).map((w) => `${w.idempotency_key}:${w.status}:${w.updated_at}`).join("|");
+  }
+
+  function latestFirst(a, b) {
+    return String(b.updated_at || "").localeCompare(String(a.updated_at || ""));
   }
 
   /** Text with http(s) links turned into anchors, built as DOM nodes. */
@@ -215,6 +287,7 @@
     if (res.status === 401) {
       $("#token-banner").hidden = false;
       $("#token-input").focus();
+      setLive("offline", "Locked");
       throw new ApiError(401, "Ops token required");
     }
     const data = await res.json().catch(() => null);
@@ -246,8 +319,13 @@
     const m = await api("/api/ops/metrics");
     $("#kpi-contacted").textContent = m.contacted.toLocaleString("en-IN");
     $("#kpi-resolved").textContent = m.resolved.toLocaleString("en-IN");
-    $("#kpi-rescued").textContent = `${m.rescued_pct}%`;
-    $("#kpi-rescued-sub").textContent = `${m.rescued} rescued · ${m.rto_confirmed} RTO`;
+    $("#kpi-rescued").textContent = m.rescued.toLocaleString("en-IN");
+    const saved = m.est_rto_cost_avoided_inr ?? m.rescued * RTO_COST_INR;
+    const sub = `${fmtInr(saved)} RTO saved · ${m.rescued_pct}% of contacted`;
+    // Two pieces, so a narrow tile wraps between them instead of cutting "5.6% of contacted" in half.
+    $("#kpi-rescued-sub").replaceChildren(`${fmtInr(saved)} RTO saved · `, el("span", { class: "nowrap" }, `${m.rescued_pct}% of contacted`));
+    $("#kpi-rescued-tile").title = `${m.rescued} shipments saved from return-to-origin (${sub}; ${m.rto_confirmed} returned to seller). `
+      + "A rescue is a re-attempt, new address or prepaid switch confirmed in the TMS.";
     $("#kpi-ttr").textContent = fmtMinutes(m.median_time_to_resolve_minutes);
     $("#kpi-ttr-sub").textContent = m.p90_time_to_resolve_minutes === null ? "" : `p90 ${fmtMinutes(m.p90_time_to_resolve_minutes)}`;
     $("#kpi-cost").textContent = fmtInr(m.cost_per_rescued_inr);
@@ -308,8 +386,9 @@
         `waiting ${fmtMinutes(c.minutes_waiting)}`)
       : null;
     const chips = [statusChip(c.status)];
-    if (c.mode === "human") chips.push(chip(c.assigned_to ? `Human · ${c.assigned_to}` : "Human", "human"));
-    if (c.outcome) chips.push(chip(OUTCOME_LABELS[c.outcome] || c.outcome, "muted", true));
+    const owner = ownerChip(c, false);
+    if (owner) chips.push(owner);
+    if (showOutcomeChip(c)) chips.push(chip(OUTCOME_LABELS[c.outcome] || c.outcome, "muted", true));
     chips.push(chip(REASONS[c.reason_code] || c.reason_code || "–", "muted", true));
     chips.push(chip(LANGS[c.language] || c.language, "muted", true));
 
@@ -327,19 +406,63 @@
     return el("li", {}, button);
   }
 
+  /** Who holds the conversation: a named agent, nobody yet (bot handed it over), or the bot. */
+  function ownership(c) {
+    if (c.mode !== "human") return "bot";
+    return c.assigned_to ? "agent" : "unassigned";
+  }
+
+  function ownerChip(c, withBot) {
+    const open = OPEN_STATUSES.has(c.status);
+    const who = ownership(c);
+    if (who === "agent") return chip(`Human · ${c.assigned_to}`, "human");
+    if (!open) return null;  // closed conversations: nobody is acting on them any more
+    if (who === "unassigned") return chip("Waiting for agent", "needs_ops");
+    return withBot ? chip("Bot", "active", true) : null;
+  }
+
+  /** The outcome chip, unless it only repeats the status chip ("Opted out" twice). */
+  function showOutcomeChip(c) {
+    return !!c.outcome && !(c.outcome === "opt_out" && c.status === "opted_out");
+  }
+
   // ------------------------------------------------------------------ conversation
 
   async function selectConversation(id) {
+    if (id !== state.selectedId) {
+      // A half-typed reply belongs to the previous customer: never carry it across.
+      const box = $("#composer-text");
+      box.value = "";
+      box.style.height = "";  // back to one row (autosize would read 0 while the pane is still hidden)
+      state.showAllEvents = false;
+      // A write dialog opened for the previous customer must not stay open over the next one.
+      const dialog = $("#dialog");
+      if (dialog.open && dialog.dataset.conv && dialog.dataset.conv !== id) dialog.close();
+    }
     state.selectedId = id;
     state.tms = null;
+    state.tmsSig = "";
     if (location.hash !== `#c=${id}`) history.replaceState(null, "", `#c=${id}`);
     renderList();
+    markStale();
     showPane("chat-pane");
     await loadDetail({ includeTms: true });
   }
 
-  /** Load the selected conversation. Only the latest request's answer is rendered. */
-  async function loadDetail({ includeTms }) {
+  /** While another conversation's detail is still on screen (the new one is loading), dim it and make it inert. */
+  function markStale() {
+    const stale = !!state.detail && state.detail.conversation.id !== state.selectedId;
+    for (const node of [$("#chat"), $("#ship")]) {
+      node.classList.toggle("is-stale", stale);
+      node.setAttribute("aria-busy", String(stale));
+    }
+  }
+
+  /**
+   * Load the selected conversation. Only the latest request's answer is rendered.
+   * `background` refreshes do not toast failures; they throw so the live badge can say "Offline".
+   */
+  async function loadDetail({ includeTms = false, background = false } = {}) {
     if (!state.selectedId) return;
     const id = state.selectedId;
     const seq = ++state.detailSeq;
@@ -349,8 +472,14 @@
       const data = await api(`/api/ops/conversations/${encodeURIComponent(id)}?include_tms=${withTms}`);
       if (seq !== state.detailSeq) return;
       state.detail = data;
-      if (withTms) state.tms = data.tms;
+      const sig = writebackSig(data.writebacks);
+      if (withTms) {
+        state.tms = data.tms;
+        state.tmsSig = sig;
+      }
       renderDetail();
+      // The bot or the customer wrote to the TMS since our snapshot (re-attempt, STOP, ...): fetch it again.
+      if (!withTms && sig !== state.tmsSig) loadDetail({ includeTms: true, background: true }).catch(() => {});
     } catch (err) {
       if (seq !== state.detailSeq) return;
       if (err.status === 404) {
@@ -358,6 +487,8 @@
         state.selectedId = null;
         state.detail = null;
         renderDetail();
+      } else if (background) {
+        throw err;
       } else {
         toast(err.message, "error");
       }
@@ -370,6 +501,7 @@
     $("#chat").hidden = !d;
     $("#ship-empty").hidden = !!d;
     $("#ship").hidden = !d;
+    markStale();
     if (!d) return;
     const c = d.conversation;
     const ndr = d.ndr || {};
@@ -377,20 +509,24 @@
     $("#chat-name").textContent = `${ndr.customer_name || "Customer"} · ${c.brand || ""}`;
     $("#chat-meta").replaceChildren(
       el("span", { class: "mono" }, c.awb), ` · ${REASONS[c.reason_code] || c.reason_code || ""}`,
-      ` · ${LANGS[c.language] || c.language} · ${c.channel} · state ${c.state}`);
+      ` · ${LANGS[c.language] || c.language}`,
+      c.status === "active" && c.mode !== "human" && c.state ? ` · ${STATE_LABELS[c.state] || humanize(c.state)}` : "");
     const chips = [statusChip(c.status)];
-    chips.push(c.mode === "human" ? chip(c.assigned_to ? `Human · ${c.assigned_to}` : "Human", "human") : chip("Bot", "active", true));
-    if (c.outcome) chips.push(chip(OUTCOME_LABELS[c.outcome] || c.outcome, "muted", true));
+    const owner = ownerChip(c, true);
+    if (owner) chips.push(owner);
+    if (showOutcomeChip(c)) chips.push(chip(OUTCOME_LABELS[c.outcome] || c.outcome, "muted", true));
     $("#chat-chips").replaceChildren(...chips);
     $("#link-customer-view").href = `/chat/${encodeURIComponent(c.id)}`;
 
-    const human = c.mode === "human";
+    // Only a named agent owns the chat. A hand-off from the bot (mode human, nobody assigned) still needs a takeover.
+    const owned = ownership(c) === "agent";
+    const unassigned = ownership(c) === "unassigned";
     const takeover = $("#btn-takeover");
-    takeover.textContent = human ? "Release to bot" : "Take over";
-    takeover.classList.toggle("btn-primary", !human);
+    takeover.textContent = owned ? "Release to bot" : "Take over";
+    takeover.classList.toggle("btn-primary", !owned);
     // The server says whether the customer is on the suppression list (STOP here or on another shipment).
     const silenced = c.suppressed === true || c.status === "opted_out";
-    takeover.disabled = silenced && !human;  // a person who already has the chat can still hand it back
+    takeover.disabled = silenced && !owned;  // a person who already has the chat can still hand it back
     $("#optout-banner").hidden = !silenced;
     // Say where the STOP came from: this chat, or another parcel of the same customer.
     const oo = c.optout;
@@ -400,28 +536,45 @@
     const call = $("#btn-call");
     call.hidden = !state.config.voice_enabled;
     call.disabled = silenced;
-    const composerOn = human && !silenced;
+    const composerOn = owned && !silenced;
     $("#composer-text").disabled = !composerOn;
     $("#composer-send").disabled = !composerOn;
     $("#composer-text").placeholder = silenced ? "Customer opted out — no further messages"
-      : composerOn ? `Reply as ${c.assigned_to || "agent"}…` : "Take over to reply to the customer";
-    $$(".quick-actions [data-action]").forEach((b) => { b.disabled = silenced; });
+      : composerOn ? `Reply as ${c.assigned_to}…`
+        : unassigned ? "The bot handed this to the desk. Take over to reply." : "Take over to reply to the customer";
+    // After a return to seller is confirmed the TMS refuses every change, so do not offer them.
+    const returned = c.outcome === "rto" || (state.tms && state.tms.status === "RTO_CONFIRMED");
+    $$(".quick-actions [data-action]").forEach((b) => {
+      b.disabled = silenced || returned;
+      b.title = silenced ? "The customer opted out" : returned ? "The parcel is going back to the seller; the TMS accepts no more changes" : "";
+    });
 
-    renderMessages(d.messages);
+    renderMessages(d.messages, d.writebacks);
     renderShipment(d);
   }
 
-  function renderMessages(messages) {
+  function renderMessages(messages, writebacks) {
     const box = $("#messages");
     const nearBottom = box.scrollHeight - box.scrollTop - box.clientHeight < 80;
+    // Successful TMS writes are shown in the thread too, so the whole story reads in one place.
+    const items = messages.map((m) => ({ at: m.created_at, m }));
+    for (const w of writebacks || []) {
+      if (w.status === "succeeded") items.push({ at: w.updated_at, w });
+    }
+    items.sort((a, b) => String(a.at).localeCompare(String(b.at)));
     const nodes = [];
     let lastDay = "";
-    for (const m of messages) {
-      const day = fmtDay(m.created_at);
+    for (const item of items) {
+      const day = fmtDay(item.at);
       if (day !== lastDay) {
         nodes.push(el("li", { class: "day-sep", "aria-hidden": "true" }, day));
         lastDay = day;
       }
+      if (item.w) {
+        nodes.push(writeMarker(item.w));
+        continue;
+      }
+      const m = item.m;
       const label = m.sender === "agent" ? `Agent${m.meta && m.meta.agent ? ` · ${m.meta.agent}` : ""}`
         : m.sender === "bot" ? "Bot" : m.sender === "customer" ? "Customer" : null;
       nodes.push(el("li", { class: `msg msg-${m.sender}` },
@@ -432,6 +585,14 @@
     box.replaceChildren(...nodes);
     if (nearBottom || box.dataset.conv !== state.selectedId) box.scrollTop = box.scrollHeight;
     box.dataset.conv = state.selectedId;
+  }
+
+  function writeMarker(w) {
+    const summary = payloadSummary(w.action, w.payload);
+    const text = `✓ ${WRITE_LABELS[w.action] || humanize(w.action)}${summary ? ` · ${summary}` : ""} — written to TMS`;
+    return el("li", { class: "msg msg-system msg-write", title: `Idempotency key ${w.idempotency_key}` },
+      el("div", { class: "bubble" }, text),
+      el("time", { class: "msg-time", datetime: w.updated_at }, `${fmtTime(w.updated_at)} · key …${w.idempotency_key.slice(-8)}`));
   }
 
   /** Hint the script to assistive tech and font fallback. */
@@ -454,7 +615,7 @@
         ["Reason", REASONS[ndr.reason_code] || ndr.reason_code],
         ["Courier", ndr.courier_remark],
         ["Attempt", `#${ndr.attempt_no ?? "–"} · ${fmtDateTime(ndr.attempted_at)}`],
-        ["Payment", `${ndr.payment_mode || "–"} · ${fmtInr(ndr.cod_amount)}`],
+        ["Payment", `${paymentLabel(ndr.payment_mode)} · ${fmtInr(ndr.cod_amount)}`],
         ["Customer", ndr.customer_name],
         ["Phone", ndr.phone || "–"],
         ["Language", ndr.preferred_language ? (LANGS[ndr.preferred_language] || ndr.preferred_language) : "Not set"],
@@ -464,9 +625,44 @@
       ];
       facts.replaceChildren(...rows.flatMap(([k, v]) => [el("dt", {}, k), el("dd", {}, v || "–")]));
     }
+    renderOutcome(d);
     renderTms();
     renderLedger(d.writebacks);
     renderTimeline(d.timeline);
+  }
+
+  /** The latest write to the TMS (not the opt-out), as the first card of the shipment pane. */
+  function renderOutcome(d) {
+    const card = $("#outcome-card");
+    const w = (d.writebacks || []).filter((r) => r.action !== "opt_out").sort(latestFirst)[0];
+    if (!w) {
+      card.hidden = true;
+      card.replaceChildren();
+      return;
+    }
+    const kind = w.status === "succeeded" ? "ok" : (w.status === "rejected" || w.status === "failed") ? "bad" : "pending";
+    const head = {
+      ok: "✓ Written to TMS",
+      pending: "Being confirmed with the TMS…",
+      bad: w.status === "rejected" ? "✗ The TMS rejected it" : "✗ The TMS write failed",
+    }[kind];
+    const summary = payloadSummary(w.action, w.payload);
+    const tries = Number(w.attempts) || 0;
+    const effect = kind !== "ok" ? null
+      : RESCUE_ACTIONS.has(w.action) ? `Return to origin avoided · about ${fmtInr(RTO_COST_INR)} of return freight saved`
+        : w.action === "rto" ? "The parcel goes back to the seller" : null;
+    card.className = `card outcome outcome-${kind}`;
+    card.replaceChildren(...[  // filter: replaceChildren would print a null as the text "null"
+      el("p", { class: "outcome-head" }, head),
+      el("p", { class: "outcome-what" }, WRITE_LABELS[w.action] || humanize(w.action), summary ? ` · ${summary}` : ""),
+      effect ? el("p", { class: "outcome-line" }, effect) : null,
+      state.tms && state.tms.status ? el("p", { class: "outcome-line" }, `TMS now: ${outcomeTmsLabel(state.tms.status, w, kind)}`) : null,
+      kind === "bad" && w.last_error ? el("p", { class: "outcome-line" }, w.last_error) : null,
+      el("p", { class: "outcome-key", title: w.idempotency_key },
+        "Idempotency key ", el("span", { class: "mono" }, `…${w.idempotency_key.slice(-8)}`),
+        ` · ${tries} ${tries === 1 ? "try" : "tries"} · safe to retry, never double-booked`),
+    ].filter(Boolean));
+    card.hidden = false;
   }
 
   function renderTms() {
@@ -482,22 +678,30 @@
     }
     const addr = s.address || {};
     const statusKind = { NDR: "needs_ops", REATTEMPT_SCHEDULED: "succeeded", RTO_CONFIRMED: "failed" }[s.status];
-    const facts = el("dl", { class: "facts" },
-      el("dt", {}, "Status"), el("dd", {}, chip(humanize(s.status), statusKind)),
-      el("dt", {}, "Next attempt"), el("dd", {}, s.next_attempt ? `${fmtDate(s.next_attempt.date)} · ${SLOTS[s.next_attempt.slot] || s.next_attempt.slot}` : "–"),
-      el("dt", {}, "Payment"), el("dd", {}, s.payment_mode || "–"),
-      el("dt", {}, "Opted out"), el("dd", {}, s.opted_out ? chip("Yes", "opted_out") : "No"),
-      el("dt", {}, "Address"), el("dd", {}, [addr.line1, addr.landmark, addr.city, addr.pincode].filter(Boolean).join(", ") || "–"));
+    const rows = [
+      ["Status", chip(tmsStatusLabel(s.status), statusKind)],
+      // The TMS keeps the old slot after an RTO; it no longer means anything.
+      s.status === "RTO_CONFIRMED" ? null
+        : ["Next attempt", s.next_attempt ? `${fmtDate(s.next_attempt.date)} · ${SLOTS[s.next_attempt.slot] || s.next_attempt.slot}` : "–"],
+      ["Payment", paymentLabel(s.payment_mode)],
+      s.payment_link ? ["Payment link", el("a", { href: s.payment_link, target: "_blank", rel: "noopener noreferrer" }, s.payment_link)] : null,
+      ["Opted out", s.opted_out ? chip("Yes", "opted_out") : "No"],
+      ["Address", [addr.line1, addr.landmark, addr.city, addr.pincode].filter(Boolean).join(", ") || "–"],
+    ].filter(Boolean);
+    const facts = el("dl", { class: "facts" }, ...rows.flatMap(([k, v]) => [el("dt", {}, k), el("dd", {}, v)]));
     const reattempts = (s.timeline || []).filter((e) => e.event === "REATTEMPT_SCHEDULED").length;
     const warn = reattempts > 1
       ? el("p", { class: "notice" }, `${reattempts} re-attempts booked in the TMS timeline — check for a double booking.`)
       : null;
-    const tl = el("ol", { class: "timeline" }, ...(s.timeline || []).map((e) =>
-      el("li", { class: GOOD_EVENTS.has(e.event) ? "tl-good" : "" },
-        el("div", { class: "tl-type" }, humanize(e.event)),
+    const tl = el("ol", { class: "timeline" }, ...(s.timeline || []).map((e) => {
+      const detail = typeof e.detail === "string" ? (REASONS[e.detail] || e.detail) : e.detail ? JSON.stringify(e.detail) : "";
+      return el("li", { class: GOOD_EVENTS.has(e.event) ? "tl-good" : "" },
+        el("div", { class: "tl-type" }, TMS_EVENT_LABELS[e.event] || humanize(e.event)),
         el("div", { class: "tl-meta" }, fmtDateTime(e.at)),
-        e.detail ? el("div", { class: "tl-detail" }, typeof e.detail === "string" ? e.detail : JSON.stringify(e.detail)) : null)));
-    body.replaceChildren(facts, warn, el("h4", { class: "subtle", style: "margin:10px 0 6px" }, "TMS timeline"), tl);
+        detail ? el("div", { class: "tl-detail" }, linkify(detail)) : null);
+    }));
+    // replaceChildren would print a null argument as the text "null": pass only real nodes.
+    body.replaceChildren(...[facts, warn, el("h4", {}, "TMS timeline"), tl].filter(Boolean));
   }
 
   function renderLedger(rows) {
@@ -523,32 +727,45 @@
     if (!p) return "";
     if (action === "reattempt") return `${fmtDate(p.date)} · ${SLOTS[p.slot] || p.slot || ""}`;
     if (action === "address") return [p.line1, p.landmark, p.pincode].filter(Boolean).join(", ");
-    if (action === "payment_mode") return p.mode || "";
+    if (action === "payment_mode") return p.mode === "prepaid" ? "" : humanize(p.mode);
     if (action === "rto") return p.reason || "";
     return "";
   }
 
   function renderTimeline(events) {
     const list = $("#timeline");
-    if (!events || !events.length) {
+    const toggle = $("#timeline-toggle");
+    const all = events || [];
+    const chatty = all.filter((e) => CHATTY_EVENTS.has(e.type)).length;
+    toggle.hidden = chatty === 0;
+    toggle.textContent = state.showAllEvents ? "Hide messages" : `Show all ${all.length} events`;
+    toggle.setAttribute("aria-expanded", String(state.showAllEvents));
+    const shown = state.showAllEvents ? all : all.filter((e) => !CHATTY_EVENTS.has(e.type));
+    if (!shown.length) {
       list.replaceChildren(el("li", {}, el("span", { class: "subtle" }, "No events yet.")));
       return;
     }
-    list.replaceChildren(...events.map((e) => {
+    list.replaceChildren(...shown.map((e) => {
       const cls = GOOD_EVENTS.has(e.type) ? "tl-good" : BAD_EVENTS.has(e.type) ? "tl-bad" : WARN_EVENTS.has(e.type) ? "tl-warn" : "";
       const detail = detailSummary(e.detail);
       return el("li", { class: cls },
-        el("div", { class: "tl-type" }, humanize(e.type)),
-        el("div", { class: "tl-meta" }, `${fmtDateTime(e.created_at)} · ${e.actor || "system"}`),
+        el("div", { class: "tl-type" }, EVENT_LABELS[e.type] || humanize(e.type)),
+        el("div", { class: "tl-meta" }, `${fmtDateTime(e.created_at)} · ${actorLabel(e.actor)}`),
         detail ? el("div", { class: "tl-detail" }, detail) : null);
     }));
+  }
+
+  function actorLabel(actor) {
+    if (!actor) return "system";
+    const m = /^agent:(.+)$/.exec(actor);
+    return m ? m[1] : actor;
   }
 
   function detailSummary(detail) {
     if (!detail || typeof detail !== "object") return "";
     return Object.entries(detail)
-      .filter(([, v]) => v !== null && v !== "" && typeof v !== "object")
-      .map(([k, v]) => `${k}: ${v}`)
+      .filter(([k, v]) => v !== null && v !== "" && typeof v !== "object" && !QUIET_DETAIL_KEYS.has(k))
+      .map(([k, v]) => `${humanize(k).toLowerCase().replace(/\b(ndr|tms|rto|awb|cod)\b/g, (s) => s.toUpperCase())}: ${REASONS[v] || v}`)
       .join(" · ");
   }
 
@@ -587,6 +804,7 @@
           ok.disabled = false;
         } else if (result && result.next) {
           openDialog(result.next);
+          if (result.error) $("#dialog-error").textContent = result.error;  // e.g. back to the form after a TMS rejection
         } else {
           dialog.close();
         }
@@ -604,22 +822,28 @@
     return el("label", { class: "field" }, el("span", {}, label), control);
   }
 
-  function confirmStep(title, summary, payloadAction, payload, danger) {
+  /** Final step before a write. `back()` (optional) rebuilds the form step, shown again if the TMS rejects the write. */
+  function confirmStep(convId, title, summary, payloadAction, payload, danger, back) {
     return {
       title,
       ok: "Confirm & write to TMS",
       danger,
       body: () => el("div", {},
         el("p", { class: "confirm-summary" }, summary),
-        el("p", { class: "subtle" }, "This writes to the TMS with an idempotency key. The courier app picks it up on its next run.")),
-      submit: () => runAction(payloadAction, payload),
+        el("p", { class: "subtle" }, "This writes to the TMS with an idempotency key, so a retry can never book it twice. The courier app picks it up on its next run.")),
+      submit: async () => {
+        const result = await runAction(convId, payloadAction, payload);
+        if (result && result.error && back) return { next: back(), error: result.error };
+        return result;
+      },
     };
   }
 
-  async function runAction(action, payload) {
+  /** Write to the TMS for `convId`: the conversation the dialog was opened for, even if the selection moved since. */
+  async function runAction(convId, action, payload) {
     const agent = agentName();
     if (!agent) return { error: "Enter your name first." };
-    const id = state.selectedId;
+    const id = convId;
     const { result } = await api(`/api/ops/conversations/${encodeURIComponent(id)}/actions`,
       { method: "POST", body: { agent, action, payload } });
     if (result.ok) {
@@ -638,6 +862,7 @@
     if (!state.detail) return;
     if (!agentName()) return;
     const c = state.detail.conversation;
+    $("#dialog").dataset.conv = c.id;  // cleared on close; selecting another conversation closes the dialog
     const ndr = state.detail.ndr || {};
     if (action === "reattempt") {
       const window_ = reattemptWindow();
@@ -657,34 +882,16 @@
           if (!window_.includes(date)) {
             return { error: `Pick one of: ${window_.map(fmtDate).join(", ")} (today to +3 days, no Sundays).` };
           }
-          return { next: confirmStep("Confirm re-attempt",
+          return { next: confirmStep(c.id, "Confirm re-attempt",
             `Re-attempt ${c.awb} on ${fmtDate(date)}, ${SLOTS[slot.value].toLowerCase()}.`,
             "reattempt", { date, slot: slot.value, note: `Scheduled by ops (${$("#agent-name").value.trim()})` }) };
         },
       });
     } else if (action === "address") {
       const addr = ndr.address || {};
-      const line1 = el("input", { name: "line1", required: true, maxlength: 200, value: addr.line1 || "" });
-      const landmark = el("input", { name: "landmark", required: true, maxlength: 120, value: addr.landmark || "" });
-      const city = el("input", { name: "city", required: true, maxlength: 80, value: addr.city || "" });
-      const pincode = el("input", { name: "pincode", required: true, inputmode: "numeric", pattern: "[0-9]{6}", maxlength: 6, value: addr.pincode || "" });
-      openDialog({
-        title: `Update address · ${c.awb}`,
-        ok: "Review",
-        body: () => el("div", { class: "stack" },
-          field("House / flat, building, street", line1),
-          field("Landmark", landmark),
-          el("div", { class: "field-row" }, field("City", city), field("Pincode", pincode))),
-        submit: () => {
-          const v = { line1: line1.value.trim(), landmark: landmark.value.trim(), city: city.value.trim(), pincode: pincode.value.trim() };
-          if (!v.line1 || !v.landmark || !v.city) return { error: "House/flat, landmark and city are all required." };
-          if (!/^\d{6}$/.test(v.pincode)) return { error: "Pincode must be exactly 6 digits." };
-          return { next: confirmStep("Confirm new address",
-            `${v.line1}, near ${v.landmark}, ${v.city} ${v.pincode}`, "address", v) };
-        },
-      });
+      openDialog(addressStep(c, { line1: addr.line1 || "", landmark: addr.landmark || "", city: addr.city || "", pincode: addr.pincode || "" }));
     } else if (action === "payment_mode") {
-      openDialog(confirmStep(`Switch to prepaid · ${c.awb}`,
+      openDialog(confirmStep(c.id, `Switch to prepaid · ${c.awb}`,
         `Switch ${c.awb} from cash on delivery to prepaid. The TMS sends the customer a payment link.`,
         "payment_mode", { mode: "prepaid" }));
     } else if (action === "rto") {
@@ -696,17 +903,50 @@
         body: () => el("div", {}, field("Reason", reason),
           el("p", { class: "subtle", style: "margin-top:8px" }, "Return to origin costs the brand ₹150–200. Only confirm if the customer insists.")),
         submit: () => reason.value.trim()
-          ? { next: confirmStep("Confirm return to origin", `Return ${c.awb} to origin: “${reason.value.trim()}”.`, "rto", { reason: reason.value.trim() }, true) }
+          ? { next: confirmStep(c.id, "Confirm return to origin", `Return ${c.awb} to origin: “${reason.value.trim()}”.`, "rto", { reason: reason.value.trim() }, true) }
           : { error: "Give a reason." },
       });
     }
+  }
+
+  /** Address form; `values` pre-fill it (the NDR address, or what the agent typed before a rejection). */
+  function addressStep(c, values) {
+    const line1 = el("input", { name: "line1", required: true, maxlength: 200, value: values.line1 });
+    const landmark = el("input", { name: "landmark", required: true, maxlength: 120, value: values.landmark });
+    const city = el("input", { name: "city", required: true, maxlength: 80, value: values.city });
+    const pincode = el("input", { name: "pincode", required: true, inputmode: "numeric", pattern: "[0-9]{6}", maxlength: 6, value: values.pincode });
+    return {
+      title: `Update address · ${c.awb}`,
+      ok: "Review",
+      body: () => el("div", { class: "stack" },
+        field("House / flat, building, street", line1),
+        field("Landmark", landmark),
+        el("div", { class: "field-row" }, field("City", city), field("Pincode", pincode))),
+      submit: async () => {
+        const v = { line1: line1.value.trim(), landmark: landmark.value.trim(), city: city.value.trim(), pincode: pincode.value.trim() };
+        if (!v.line1 || !v.landmark || !v.city) return { error: "House/flat, landmark and city are all required." };
+        if (!/^\d{6}$/.test(v.pincode)) return { error: "Pincode must be exactly 6 digits." };
+        // Ask the TMS before the review step, so an unserviceable pincode is caught here, not at write time.
+        try {
+          const pin = await api(`/api/ops/conversations/${encodeURIComponent(c.id)}/pincodes/${v.pincode}`);
+          if (!pin.valid) return { error: `Pincode ${v.pincode} does not exist. Check it with the customer.` };
+          if (!pin.serviceable) return { error: `Pincode ${v.pincode} is not serviceable: the courier does not deliver there.` };
+        } catch (err) {
+          if (err.status === 401) throw err;
+          // TMS unreachable: let the write itself decide.
+        }
+        return { next: confirmStep(c.id, "Confirm new address",
+          `${v.line1}, near ${v.landmark}, ${v.city} ${v.pincode}`, "address", v, false, () => addressStep(c, v)) };
+      },
+    };
   }
 
   function simulateDialog() {
     const reason = el("select", { name: "reason_code" }, ...Object.entries(REASONS).map(([v, l]) => el("option", { value: v }, l)));
     const language = el("select", { name: "language" },
       el("option", { value: "en" }, "English"), el("option", { value: "hi" }, "Hindi"), el("option", { value: "ta" }, "Tamil"));
-    const name = el("input", { name: "customer_name", required: true, maxlength: 80, value: "Asha Verma" });
+    const defaultName = DEMO_NAMES[Math.floor(Math.random() * DEMO_NAMES.length)];
+    const name = el("input", { name: "customer_name", required: true, maxlength: 80, value: defaultName });
     openDialog({
       title: "Simulate an NDR (sandbox)",
       ok: "Create & open chat",
@@ -743,7 +983,8 @@
     if (!d) return;
     const agent = agentName();
     if (!agent) return;
-    const human = d.conversation.mode === "human";
+    // A bot hand-off (mode human, nobody assigned) is taken over, not released.
+    const human = ownership(d.conversation) === "agent";
     const btn = $("#btn-takeover");
     btn.disabled = true;
     try {
@@ -829,7 +1070,7 @@
 
   function autosize(t) {
     t.style.height = "auto";
-    t.style.height = `${Math.min(t.scrollHeight, 160)}px`;
+    if (t.scrollHeight) t.style.height = `${Math.min(t.scrollHeight, 160)}px`;  // 0 while hidden: keep "auto"
   }
 
   // ------------------------------------------------------------------ live refresh
@@ -839,12 +1080,28 @@
     state.refreshTimer = setTimeout(refreshAll, 300);
   }
 
+  /**
+   * Reload list, KPIs and the open conversation. The badge follows the result: a failure says
+   * "Offline", the next success puts it back to "Live" (stream open) or "Polling" (and, while
+   * polling, tries to get the stream back).
+   */
   async function refreshAll() {
     try {
-      await Promise.all([loadList(), loadMetrics(), loadDetail({ includeTms: false })]);
+      await Promise.all([loadList(), loadMetrics(), loadDetail({ background: true })]);
     } catch (err) {
       if (err.status !== 401) setLive("offline", "Offline");
+      return;
     }
+    if (sseOpen()) {
+      setLive("live", "Live");
+    } else {
+      setLive("polling", "Polling");
+      if (!state.source && Date.now() - state.sseStartedAt >= SSE_RETRY_MS) startLive();
+    }
+  }
+
+  function sseOpen() {
+    return !!state.source && state.source.readyState === 1;  // EventSource.OPEN
   }
 
   function setLive(kind, text) {
@@ -862,6 +1119,8 @@
 
   function startLive() {
     stopLive();  // exactly one live-refresh mechanism at a time
+    state.sseStartedAt = Date.now();
+    state.sseErrors = 0;
     if (!("EventSource" in window)) {
       startPolling();
       return;
@@ -872,21 +1131,30 @@
     src.onopen = () => { state.sseErrors = 0; setLive("live", "Live"); };
     src.onmessage = () => { state.sseErrors = 0; scheduleRefresh(); };
     src.onerror = () => {
+      if (state.source !== src) return;
       state.sseErrors += 1;
-      if (state.sseErrors >= SSE_MAX_ERRORS) {
+      // CLOSED means the browser gave up (e.g. an HTTP error): it will not reconnect by itself.
+      if (src.readyState === 2 || state.sseErrors >= SSE_MAX_ERRORS) {
         src.close();
         state.source = null;
         startPolling();
       } else {
-        setLive("offline", "Reconnecting…");
+        setLive("polling", "Reconnecting…");
       }
     };
   }
 
+  /** Fallback: refresh every few seconds; refreshAll() retries the stream while this runs. */
   function startPolling() {
     setLive("polling", "Polling");
     clearInterval(state.pollTimer);
     state.pollTimer = setInterval(refreshAll, POLL_FALLBACK_MS);
+  }
+
+  /** The height above the desk, so the narrow layouts can size the panes to the screen. */
+  function syncChromeHeight() {
+    const top = $(".desk").getBoundingClientRect().top + window.scrollY;
+    document.documentElement.style.setProperty("--chrome-h", `${Math.round(top)}px`);
   }
 
   // ------------------------------------------------------------------ layout (mobile tabs)
@@ -919,8 +1187,13 @@
     $("#btn-poll").addEventListener("click", pollNow);
     $("#btn-simulate").addEventListener("click", simulateDialog);
     $("#btn-refresh-tms").addEventListener("click", () => loadDetail({ includeTms: true }));
+    $("#timeline-toggle").addEventListener("click", () => {
+      state.showAllEvents = !state.showAllEvents;
+      if (state.detail) renderTimeline(state.detail.timeline);
+    });
     $$(".quick-actions [data-action]").forEach((b) => b.addEventListener("click", () => actionDialog(b.dataset.action)));
     $("#dialog-cancel").addEventListener("click", () => $("#dialog").close());
+    $("#dialog").addEventListener("close", () => { delete $("#dialog").dataset.conv; });
 
     const composer = $("#composer-text");
     $("#composer").addEventListener("submit", sendAgentMessage);
@@ -933,7 +1206,9 @@
     });
 
     const agent = $("#agent-name");
-    try { agent.value = localStorage.getItem(AGENT_KEY) || ""; } catch { /* storage disabled */ }
+    // A default name keeps the first click from failing; it is still recorded on every action and can be changed.
+    agent.value = DEFAULT_AGENT;
+    try { agent.value = localStorage.getItem(AGENT_KEY) || DEFAULT_AGENT; } catch { /* storage disabled */ }
     agent.addEventListener("change", () => {
       agent.classList.remove("needs-attention");
       try { localStorage.setItem(AGENT_KEY, agent.value.trim()); } catch { /* storage disabled */ }
@@ -948,6 +1223,25 @@
     });
 
     $$(".pane-tabs button").forEach((b) => b.addEventListener("click", () => showPane(b.dataset.pane)));
+
+    // A pasted "#c=<id>" link switches the open conversation without a reload.
+    window.addEventListener("hashchange", () => {
+      const m = location.hash.match(/^#c=(.+)$/);
+      const id = m && decodeURIComponent(m[1]);
+      if (id && id !== state.selectedId) selectConversation(id);
+    });
+
+    // Network back after an outage: reconnect the stream at once instead of waiting for the next retry.
+    window.addEventListener("online", () => { startLive(); scheduleRefresh(); });
+    window.addEventListener("offline", () => setLive("offline", "Offline"));
+
+    syncChromeHeight();
+    window.addEventListener("resize", syncChromeHeight);
+    if ("ResizeObserver" in window) {
+      const ro = new ResizeObserver(syncChromeHeight);
+      ro.observe($(".topbar"));
+      ro.observe($("#token-banner"));
+    }
 
     document.addEventListener("keydown", (ev) => {
       const typing = /^(INPUT|TEXTAREA|SELECT)$/.test(document.activeElement.tagName);

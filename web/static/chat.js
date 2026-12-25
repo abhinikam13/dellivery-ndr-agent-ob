@@ -225,6 +225,10 @@
       applyMeta(data);
       addServerMessages(messagesOf(data));
       showBanner("");
+      // After STOP nothing more is sent to this customer, so do not invite them to keep typing.
+      if (data && data.conversation && data.conversation.status === "opted_out") {
+        closeComposer("You opted out. We won't message you about this order again.");
+      }
     } catch {
       showBanner("Connection lost. Retrying…");
     } finally {
@@ -242,8 +246,16 @@
     state.stopped = true;
     clearTimeout(state.timer);
     showBanner(message);
+    closeComposer("This chat is closed");
+  }
+
+  function closeComposer(placeholder) {
+    if (els.text.disabled && els.text.placeholder === placeholder) return;
+    els.text.value = "";
     els.text.disabled = true;
     els.send.disabled = true;
+    els.text.placeholder = placeholder;
+    autosize();
   }
 
   async function send(text, existingNode) {

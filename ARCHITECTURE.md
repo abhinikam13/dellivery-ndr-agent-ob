@@ -419,10 +419,11 @@ already opted out, it returns `messages: []`.
 | `GET /api/ops/conversations?status&mode&brand&reason_code&language&outcome&q&limit&offset` | live list |
 | `GET /api/ops/conversations/{id}` | conversation (with `suppressed`), messages, NDR (phone masked), this tenant's timeline and write-backs, live TMS shipment |
 | `GET /api/ops/timeline/{awb}?tenant=` | per-shipment timeline and ledger for one tenant, with the TMS's own timeline (`tms_timeline`) |
-| `POST /api/ops/conversations/{id}/takeover` `{"agent"}` | human takeover (the bot goes silent) |
+| `POST /api/ops/conversations/{id}/takeover` `{"agent"}` | human takeover (the bot goes silent); 409 if the customer opted out |
 | `POST /api/ops/conversations/{id}/release` `{"agent"}` | hand back to the bot |
 | `POST /api/ops/conversations/{id}/messages` `{"agent","text"}` | agent sends a message: 409 unless taken over or if the customer opted out, 422 if it promises a refund/discount/compensation |
 | `POST /api/ops/conversations/{id}/actions` `{"agent","action","payload"}` | agent-triggered write-back |
+| `GET /api/ops/conversations/{id}/pincodes/{pincode}` | `{"pincode", "valid", "serviceable"}` from the TMS, so the address dialog catches an unserviceable pincode before the write |
 | `POST /api/ops/conversations/{id}/call` `{"agent"}` | place the outbound voice call now: `{"placed", "sid"}`; 409 if opted out; 503 with the missing setting when voice is disabled or not configured |
 | `GET /api/ops/config` | `{"voice_enabled", "eval_hooks_enabled", "llm_enabled"}` (no secrets); the console shows **Call customer** only when `voice_enabled` |
 | `GET /api/ops/metrics` | KPIs (see §8) |

@@ -401,13 +401,16 @@ class TMSClient:
         items = data.get("data") or []
         return items[0] if items else None
 
-    async def get_shipment(self, awb: str, *, max_retries: int | None = None) -> dict:
+    async def get_shipment(self, awb: str, *, max_retries: int | None = None,
+                           priority: str = "high") -> dict:
         """Current shipment state incl. `status`, `next_attempt`, `opted_out`, `timeline`.
 
         `max_retries` lowers the retry count for optional reads (pre-checks).
+        `priority="low"` is for reads nobody is waiting on to act (the ops console's
+        live panel): they leave 25% of the rate budget free for customer write-backs.
         """
         data, _ = await self._request("GET", f"/v1/shipments/{_seg(awb)}", op="get_shipment",
-                                      max_retries=max_retries)
+                                      max_retries=max_retries, priority=priority)
         return data
 
     async def check_pincode(self, pincode: str) -> dict:

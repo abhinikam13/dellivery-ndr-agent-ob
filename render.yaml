@@ -1,21 +1,26 @@
-# Render Blueprint: one Docker web service with a persistent disk for SQLite.
+# Render Blueprint: one Docker web service on the free plan.
 # Deploy: Render dashboard -> New -> Blueprint -> this repo. Secrets marked
 # `sync: false` are prompted for on first deploy and never stored in git.
+#
+# Free plan trade-offs (see README "Deploy"):
+#   * No persistent disk: the SQLite file lives on the container's own disk and
+#     is reset on every redeploy or restart. The TMS (the system of record the
+#     graders check) is unaffected, and idempotency keys are derived from the
+#     outcome, so a reset never causes a double booking.
+#   * The service sleeps after ~15 minutes without traffic; the first request
+#     after that takes up to a minute. Open /healthz shortly before a demo.
+# For a pilot, switch to `plan: starter` and add a disk mounted at /var/data.
 services:
   - type: web
     name: dellivery-ndr-rescue
     runtime: docker
     dockerfilePath: ./Dockerfile
     dockerContext: .
-    plan: starter            # persistent disks need a paid instance
+    plan: free
     region: singapore        # closest Render region to India
     numInstances: 1          # SQLite + in-process locks: exactly one instance
     healthCheckPath: /healthz
     autoDeploy: true
-    disk:
-      name: ndr-data
-      mountPath: /var/data
-      sizeGB: 1
     envVars:
       - key: DATABASE_PATH
         value: /var/data/app.db
