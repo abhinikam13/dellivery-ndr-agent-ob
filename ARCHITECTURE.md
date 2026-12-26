@@ -41,6 +41,8 @@ next run.
 │     pii.py           masking for prompts, redaction filter for logs                      │
 │     dates.py         IST calendar, re-attempt window (today..+3, no Sundays)             │
 │     templates.py     every customer-facing sentence, in 4 languages / native scripts     │
+│     guard.py         blocks promises (refund/discount/…) in any outbound text            │
+│     pincodes.py      city from a pincode's 3-digit prefix (560xxx → Bengaluru)           │
 │     engine.py        per-conversation state machine; the only place decisions are made   │
 │  app/scheduler.py    one reminder after silence → hand to ops; optional voice call       │
 │  app/brands.py       per-brand tone / allowed actions / languages (config/brands.yaml)   │
@@ -48,12 +50,15 @@ next run.
 │                                                                                          │
 │  app/api/eval.py     POST /api/eval/conversations[/{id}/messages]  (EVAL_HOOKS_ENABLED)  │
 │  app/api/chat.py     customer web chat API (WhatsApp-style UI at /chat/{id})             │
-│  app/api/ops.py      ops console API: list/filter, conversation, takeover, metrics       │
+│  app/api/ops.py      ops console API: list/filter, conversation, takeover, actions,      │
+│                      call customer, simulate, config, metrics, live stream               │
 │  app/api/webhook.py  POST /webhooks/tms (NDR re-read from the TMS, never trusted)        │
-│  app/api/voice.py    Twilio callback for the outbound voice menu (bonus)                 │
+│  app/voice.py        outbound Twilio call (To/From/Url only), demo number, menu TwiML    │
+│  app/api/voice.py    Twilio callbacks: /api/voice/menu/{id} (menu) + /gather/{id} (key)  │
 │  web/                console.html (ops desk), chat.html (customer), static assets        │
 │                                                                                          │
-│  SQLite (WAL): ndrs, conversations, messages, timeline_events, writebacks, optouts       │
+│  SQLite (WAL): tenants, ndrs, conversations, messages, timeline_events, writebacks,      │
+│                optouts, kv                                                               │
 └──────────────────────────────────────────────────────────────────────────────────────────┘
           ▲                                   ▲                                ▲
    customer web chat                    ops console                    Anthropic API
@@ -113,7 +118,7 @@ Whatever the opening, the customer can steer to any outcome. Someone with an
 **A day and an address together** ("kal sham, 7th cross rd hoodi, blr ye address pe"). The address goes first,
 the day is kept in `slots.pending_reattempt` (also when it comes later, while the address is collected or read
 back, or when an unconfirmed re-attempt read-back is interrupted by an address change). The first reply says the
-time was noted (`reattempt_noted`). Right after the address write succeeds, the same turn reads the day back
+time was noted (`reattempt_noted`). A Sunday is swapped for the nearest bookable day right away and said so (`reattempt_noted_sunday`). A day outside the window is not claimed as noted; the customer is told they will be asked for a day once the address is saved (`reattempt_noted_unavailable`). Right after the address write succeeds, the same turn reads the day back
 on its own (`confirm_reattempt_next`, or `confirm_reattempt_sunday` proposing the next bookable day when it was
 a Sunday; a day outside the window asks for another day); it is written only after its own yes. A failed or
 rejected address write never moves on to the day, and a day already booked is not read back again. "Naya
@@ -128,7 +133,7 @@ whole address was collected, a new line corrects it: a full line with its own nu
 Flat 9, Lake View Apartments"), a bare number replaces only the number, and a street keeps the number. The city
 travels in its own field: city names and shorthand (`blr`, `bombay`, `dilli`, `hyd`, `madras`, `ggn`, `cal` …)
 are taken out of line1 (also when named before the address: "mumbai ka address: flat 12, ..."), and a city other
-than the NDR's is read back ("City: Mumbai") and written. The request itself is not a piece ("address badal do,
+than the NDR's is read back ("City: Mumbai") and written. When no city is named, the new pincode's three-digit prefix gives the city (`app/agent/pincodes.py`: 560xxx is Bengaluru, 411xxx is Pune …). If that city differs from the NDR's, it is written and read back the same way, so a Bengaluru pincode on a Mumbai NDR is not written with "Mumbai". An unknown prefix keeps the NDR's city. The request itself is not a piece ("address badal do,
 flat 701" gives "flat 701"), and initials stay in the street name ("J.P. Nagar").
 
 ### 4.3 Language
@@ -145,6 +150,7 @@ last customer message**:
   Hindi or Hinglish conversation a tie stays `hinglish`
 * a short Latin message with no cue (`ok`, `yes`) or an address on its own keeps the conversation's language
   (block letters, "9th main" and a landmark's name such as "near Art of Living" do not count as English)
+* Latin script with an unambiguous Roman-Tamil (Tanglish) word (`naalai`, `kaalai`, `anuppunga`, `vendam`, `mugavari`, `sevvai` …), at least as many as strong Hindi cues → `ta` (replies in Tamil script) from any conversation language; ambiguous Tanglish words (`sari`, `illa`, `veedu` …) keep `ta` only in a Tamil conversation
 * anything else → `en`
 
 Mixed-script messages (for example a Tamil sentence containing a Roman address)
@@ -174,7 +180,10 @@ class TMSClient:
     async def list_ndrs(self, status: str = "open", per_page: int = 50, start_page: int = 1,
                         max_pages: int | None = None, priority: str = "low") -> AsyncIterator[dict]
     async def get_ndr(self, awb: str) -> dict | None            # GET /v1/ndr?awb=
-    async def get_shipment(self, awb: str, *, max_retries: int | None = None) -> dict  # GET /v1/shipments/{awb}
+    async def list_ndrs_page(self, status: str = "open", page: int = 1, per_page: int = 50,
+                             priority: str = "low") -> dict   # one page: data, total, next_page
+    async def get_shipment(self, awb: str, *, max_retries: int | None = None,
+                           priority: str = "high") -> dict  # GET /v1/shipments/{awb}
     async def check_pincode(self, pincode: str) -> dict         # {"pincode","valid","serviceable"}; cached 24h
     async def reattempt(self, awb, date: str, slot: str, note: str | None, *, idempotency_key: str) -> dict
     async def update_address(self, awb, line1, landmark, city, pincode, *, idempotency_key: str) -> dict
@@ -194,7 +203,7 @@ async def create_tenant(name: str, base_url: str | None = None) -> dict   # POST
 
 * **Rate limiting.** One async sliding-window limiter per API key: at most
   `TMS_RATE_LIMIT_PER_MIN` (default 24) requests in any 60 s, matching how the
-  TMS counts its 30/min. `priority="low"` callers (the poller) wait while fewer
+  TMS counts its 30/min. `priority="low"` callers (the poller and the ops console's live shipment panel) wait while fewer
   than 25% of the window is free. A 429 blocks the limiter for `Retry-After`.
   A wait that would pass the call's deadline raises `TMSUnavailable(RATE_LIMITED)`
   at once instead of sleeping.
@@ -243,7 +252,7 @@ conversations or an ops action can never interleave their writes for a shipment)
 6. On `TMSValidationError`, mark the row `rejected` with the error code, add `WRITEBACK_REJECTED`, and return `ok=False`. The engine re-asks the customer.
 7. On `TMSUnavailable` (the response may have been lost), **reconcile**: `GET /v1/shipments/{awb}` and check whether the state already reflects the payload (`next_attempt == {date, slot}`, address pincode/line1 match, `payment_mode != COD`, `status == RTO_CONFIRMED`, `opted_out == true`). If it does, mark the row `succeeded`. If the read shows it did not land and budget is left, retry the write once more with the **same key**. Otherwise mark the row **`unknown`**, add `WRITEBACK_FAILED` with `outcome: unknown`, and return `status="unknown"`. The engine tells the customer the request is being confirmed (`writeback_pending`), never that it failed, and the scheduler retries it with the same key.
 
-The address payload is `{line1, landmark, city, pincode}`, with `city` taken from the NDR's existing address.
+The address payload is `{line1, landmark, city, pincode}`. `city` is the city the customer named, else the city of the new pincode's prefix when it differs from the NDR's (`app/agent/pincodes.py`), else the NDR's existing city. A desk agent's address action defaults to the NDR's city.
 
 ### 5.3 Ingestion (`app/tms/ingest.py`, `app/api/webhook.py`)
 
@@ -260,7 +269,7 @@ async def ensure_webhook_registered(api_key: str) -> None   # POST /v1/webhooks 
 NDR object. The body is never trusted: when `WEBHOOK_SECRET` is set the request
 must carry it, and in every case the NDR is re-read from the TMS by AWB and only
 the TMS's copy (with a matching `ndr_id`) goes to `ingest_ndr` with the default
-tenant key. The response is `{"ok", "started"}` and never a conversation id.
+tenant key. The response is `{"ok", "started"}` (or `{"ok", "ignored"}` for an event that is not an NDR or not confirmed by the TMS, and `{"ok", "started": false, "deferred": true}` when the TMS re-read fails and the poller is left to ingest it), never a conversation id.
 
 The poller pages through `status=open`, which shrinks as NDRs are resolved. When
 the feed's `total` dropped since the last cycle, the cursor backs up by that many
@@ -301,9 +310,9 @@ class ParseContext:
 def parse(text: str, ctx: ParseContext) -> Parsed
 ```
 
-Intent precedence: `opt_out` > `abuse` > `discount_request` > `human_request` >
+Intent precedence: `opt_out` > `abuse` > `discount_request` > `already_paid` > `human_request` >
 (in CONFIRMING: `affirm` / `deny` / a correction carrying new fields) > business
-intents > `off_topic` > `unknown`. A "yes" that also carries new fields (for
+intents > `off_topic` > a bare yes/no > `greeting` > `unknown`. A "yes" that also carries new fields (for
 example "Sorry, 411021 hai") is a correction, not an affirmation. A yes that
 restates fields ("Yes, tomorrow evening is perfect", "Haan kal subah theek hai")
 comes back as the correction intent with `affirmed=True`; the engine writes only
@@ -322,7 +331,9 @@ After an address was written, it starts a fresh address (nothing is written befo
 (a "don't change" covers only the words it governs). Words that point at the address ("ye address pe", "is
 pate par", "to this address", "deliver here", "इस पते पर", "இந்த முகவரிக்கு") and day words typed into the
 street without a comma are not part of line1. `has_house_number`, `house_number_span`, `is_unit_only` and
-`canonical_city` are exported for the engine.
+`canonical_city` are exported for the engine. `app/agent/pincodes.city_for_pincode(pin)` maps a pincode's first three
+digits to its city (560 → Bengaluru, 411 → Pune; unknown prefixes return None). When the customer names no city and a
+new pincode belongs to another city than the NDR's, the engine writes that city and reads it back ("City: Bengaluru").
 
 Dates: relative days (aaj/kal/parso, tomorrow and its typos, நாளை, Tanglish
 "naalai"), weekdays (also Tanglish: thingal, sevvai, budhan, viyazhan, velli, sani, nyayiru) and absolute dates ("24th", "24 Dec", "23/12", "24 तारीख",
@@ -381,8 +392,8 @@ def render(key: str, lang: str, **kw) -> str
 ```
 
 Every key exists for `en`, `hi` (Devanagari), `hinglish` (Roman) and `ta`
-(Tamil script). `kw` may include `name`, `brand`, `awb`, `date`, `slot`, `line1`,
-`landmark`, `pincode`, `link`, `ops_contact`, `options`, `proposal` (the bookable day offered instead of a Sunday).
+(Tamil script). `kw` may include `name`, `brand`, `amount` (COD amount), `date`, `slot`, `line1`,
+`landmark`, `city` (read back as "City: X"), `pincode`, `link`, `ops_contact`, `options`, `proposal` (the bookable day offered instead of a Sunday), `asked` (the Sunday the customer asked for) and `summary` (what was already done).
 
 `render` also takes `tone="friendly"|"formal"` (from brand config). The key
 catalogue is in `templates.KEYS`.
@@ -407,7 +418,8 @@ async def start_conversation(ndr: dict, api_key: str, *, channel: str = "web") -
     # → {"conversation": conv_row, "messages": [msg_row, ...]}; messages == [] if opted out
 async def handle_customer_message(conversation_id: str, text: str) -> list[dict]
     # stores the customer message, runs NLU + state machine + write-back, returns new bot msg rows
-async def scheduler_tick(now: datetime | None = None) -> dict         # reminders + hand-offs
+async def scheduler_tick(now: datetime | None = None) -> dict         # reminders + hand-offs (+ writes_retried)
+async def force_no_reply(conversation_id: str) -> list[dict]         # eval /timeout: reminder now, else hand-off
 async def takeover(conversation_id: str, agent: str) -> dict
 async def release(conversation_id: str, agent: str) -> dict
 async def agent_send(conversation_id: str, agent: str, text: str) -> dict
@@ -438,11 +450,13 @@ clears the pending write.
 |---|---|---|
 | `POST /api/eval/conversations` | `{"awb", "tms_api_key"}` | `{"conversation_id", "messages": [{"text"}]}` |
 | `POST /api/eval/conversations/{id}/messages` | `{"text"}` | `{"messages": [{"text"}]}`, returned only after any TMS write-back completes |
-| `POST /api/eval/conversations/{id}/timeout` | – | forces the no-reply path (reminder, then hand-off). Used by our own harness. |
+| `POST /api/eval/conversations/{id}/timeout` | – | `{"messages": [{"text"}], "status", "outcome"}`: forces the no-reply path (reminder, then hand-off). Used by our own harness. |
 
 `POST /api/eval/conversations` registers the key as a tenant, reads the NDR
-with `GET /v1/ndr?awb=`, and starts the conversation. If the shipment is
-already opted out, it returns `messages: []`.
+with `GET /v1/ndr?awb=` and the shipment with `GET /v1/shipments/{awb}` (5 s budget), and starts the conversation.
+If the TMS says the shipment is opted out, the opt-out is recorded locally and it returns `messages: []`. An earlier
+STOP the TMS never confirmed is re-sent first. Errors: 404 `NDR_NOT_FOUND`, 503 `TMS_UNAVAILABLE`, a 401/403 from the
+TMS passed through.
 
 ### 7.2 Customer chat
 
@@ -457,19 +471,20 @@ already opted out, it returns `messages: []`.
 | Method & path | Purpose |
 |---|---|
 | `GET /` → `/console` | ops console SPA |
+| `GET /healthz` | `{"ok": true}`, open without the ops token; Render's health check |
 | `GET /api/ops/conversations?status&mode&brand&reason_code&language&outcome&q&limit&offset` | live list |
-| `GET /api/ops/conversations/{id}` | conversation (with `suppressed`), messages, NDR (phone masked), this tenant's timeline and write-backs, live TMS shipment |
+| `GET /api/ops/conversations/{id}?include_tms=` | conversation (with `suppressed` and `optout`: `{"awb", "at", "here"}`, which says whether the STOP came on this shipment or another), messages, NDR (phone masked), this tenant's timeline and write-backs, live TMS shipment. The lookup is cached 15 s and sent at low priority so the bot's write-backs go first; `include_tms=false` skips it |
 | `GET /api/ops/timeline/{awb}?tenant=` | per-shipment timeline and ledger for one tenant, with the TMS's own timeline (`tms_timeline`) |
 | `POST /api/ops/conversations/{id}/takeover` `{"agent"}` | human takeover (the bot goes silent); 409 if the customer opted out |
 | `POST /api/ops/conversations/{id}/release` `{"agent"}` | hand back to the bot |
 | `POST /api/ops/conversations/{id}/messages` `{"agent","text"}` | agent sends a message: 409 unless taken over or if the customer opted out, 422 if it promises a refund/discount/compensation |
 | `POST /api/ops/conversations/{id}/actions` `{"agent","action","payload"}` | agent-triggered write-back |
 | `GET /api/ops/conversations/{id}/pincodes/{pincode}` | `{"pincode", "valid", "serviceable"}` from the TMS, so the address dialog catches an unserviceable pincode before the write |
-| `POST /api/ops/conversations/{id}/call` `{"agent"}` | place the outbound voice call now: `{"placed", "sid"}`; 409 if opted out; 503 with the missing setting when voice is disabled or not configured |
-| `GET /api/ops/config` | `{"voice_enabled", "eval_hooks_enabled", "llm_enabled"}` (no secrets); the console shows **Call customer** only when `voice_enabled` |
-| `GET /api/ops/metrics` | KPIs (see §8) |
+| `POST /api/ops/conversations/{id}/call` `{"agent"}` | place the outbound voice call now: `{"placed": true, "sid"}` (timeline `HUMAN_ACTION` voice_call); 409 if opted out; 503 with the missing setting when voice is disabled, not configured or `PUBLIC_BASE_URL` is not a public https URL; otherwise `{"placed": false, "reason", "message"}`. A Twilio rejection also carries `twilio_code` / `twilio_message` and a fix hint for common errors (e.g. 21219 unverified number), with phone numbers masked |
+| `GET /api/ops/config` | `{"voice_enabled", "eval_hooks_enabled", "llm_enabled"}` (no secrets). `voice_enabled` is true only when voice is fully configured: `VOICE_ENABLED`, Twilio credentials and numbers, and a public https `PUBLIC_BASE_URL`. The console shows **Call customer** only then |
+| `GET /api/ops/metrics?brand&reason_code&language&channel&since&until` | KPIs (see §8) |
 | `GET /api/ops/brands` | brand configs |
-| `POST /api/ops/simulate` `{"reason_code","language","customer_name"}` | creates a sandbox NDR and starts a chat |
+| `POST /api/ops/simulate` `{"reason_code","language" (en/hi/ta),"customer_name"}` | creates a sandbox NDR, gives it its own fake demo phone (so a STOP in one demo chat does not silence the next) and starts a chat: `{"conversation_id", "awb", "chat_url"}` |
 | `POST /api/ops/poll` | trigger one poll cycle |
 | `GET /api/ops/stream` | SSE "something changed" ticks for live refresh |
 
@@ -477,11 +492,16 @@ Voice callback (bonus, `app/api/voice.py`, mounted always, 404 unless `VOICE_ENA
 
 | Method & path | Purpose |
 |---|---|
-| `POST /api/voice/gather/{id}?attempt=n` | Twilio posts the caller's key press (`Digits`) or speech (`SpeechResult`). The `X-Twilio-Signature` must match `PUBLIC_BASE_URL` + path with `TWILIO_AUTH_TOKEN` (else 403); an unsigned callback (Twilio trial accounts do not sign) must name a `CallSid` this server placed for the conversation in the last 15 minutes. Under the conversation lock: 1/2 book the next valid day morning/evening, 9 confirms RTO, 3 hands to ops; anything else replays the menu once, then ops. Nothing is written for a suppressed customer, a superseded or a resolved conversation. Writes go through `writeback.perform`. |
+| `POST /api/voice/menu/{id}` | Twilio fetches the call's menu TwiML here when the call connects (the call names this URL). Same authentication as the gather callback. The menu offers the next valid day in the customer's language. Twilio hangs up silently if the customer opted out or the conversation was superseded since the call was placed, says "already done" for a resolved conversation, and hands to ops when no day can be booked. |
+| `POST /api/voice/gather/{id}?attempt=n` | Twilio posts the caller's key press (`Digits`) or speech (`SpeechResult`). A signed callback's `X-Twilio-Signature` (HMAC with `TWILIO_AUTH_TOKEN`) must match the URL Twilio called. The check tries `PUBLIC_BASE_URL` and the request's own host origin, each with and without the default port (`:443`), plus path and query. Anything else gets 403, and every callback gets 403 when no auth token is set. An unsigned callback (Twilio trial accounts do not sign) must name a `CallSid` this server placed for this conversation within `CALL_SID_VALID_SECONDS` (15 minutes), and its `AccountSid` must equal `TWILIO_ACCOUNT_SID`. A rejected callback is logged with field names only. Under the conversation lock: 1/2 book the day announced on the call (or the next valid day if that one can no longer be booked) morning/evening, 9 confirms RTO, 3 hands to ops; anything else replays the menu once, then ops. Nothing is written for a suppressed customer, a superseded or a resolved conversation, and in human mode the choice is recorded and handed to the agent without a write. Writes go through `writeback.perform`. |
 
 `app.voice.place_call(conversation)` rings `VOICE_DEMO_TO_NUMBER` (sandbox phones
-are fake) through Twilio's Calls API with the menu as inline TwiML, in the
-customer's language, and records `VOICE_CALL_PLACED`. It is called by the
+are fake) through Twilio's Calls API. The request carries only `To`, `From` and `Url`, because Twilio trial
+accounts reject anything else (`Twiml`, `Method`, `StatusCallback`). `Url` is `{PUBLIC_BASE_URL}/api/voice/menu/{id}`,
+so Twilio fetches the menu in the customer's language when the call connects. `PUBLIC_BASE_URL` must therefore be a
+public https origin (otherwise `no_public_url`). A Twilio rejection is returned, not raised, as
+`twilio_http_<status>` with Twilio's error code and message (phone numbers masked). A placed call records
+`VOICE_CALL_PLACED` (`call_sid`, `language`, `menu_date`). It is called by the
 scheduler when a silent conversation is handed to ops (`VOICE_ENABLED`) and by
 the console's **Call customer** button.
 
@@ -497,7 +517,8 @@ the console's **Call customer** button.
 | RTO confirmed | outcome = rto |
 | time to resolve | `resolved_at − first_contact_at`; median and p90 |
 | ₹ per rescued | (Σ llm_cost_usd × USD_TO_INR + Σ outbound_messages × CHANNEL_COST_INR_PER_MESSAGE) / rescued |
-| ops queue | status = needs_ops, or mode = human |
+| ops queue | status = needs_ops, or mode = human while still open (active / needs_ops) |
+| est. RTO cost avoided | rescued × ₹175 (midpoint of the ₹150–200 two-way RTO freight) |
 
 Conversations closed as `superseded` (an evaluation restart replaced them) are
 left out of every metric: they are the same shipment counted again.
@@ -512,7 +533,9 @@ id), and the console shows them in order: `NDR_INGESTED`,
 `REATTEMPT_SCHEDULED`, `ADDRESS_UPDATED`, `PAYMENT_MODE_CHANGED`,
 `RTO_CONFIRMED`, `OPTED_OUT`, `REMINDER_SENT`, `HANDED_TO_OPS`,
 `HUMAN_TAKEOVER`, `HUMAN_RELEASED`, `CONVERSATION_CLOSED`, `VOICE_CALL_PLACED`,
-`AGENT_MESSAGE_BLOCKED`, `HUMAN_ACTION`, `OUTBOUND_BLOCKED`, `CONVERSATION_REOPENED`.
+`AGENT_MESSAGE_BLOCKED`, `HUMAN_ACTION`, `OUTBOUND_BLOCKED`, `CONVERSATION_REOPENED`,
+`SKIPPED_OPTED_OUT` (started for a suppressed customer, nothing sent), `REATTEMPT_NOTED` (a day given with an address
+change, kept until the address is written) and `REATTEMPT_RESUMED` (that day read back after the address write).
 Every event carries the tenant, and the console shows only the conversation's
 tenant: every TMS key gets the same AWBs, so another grader's booking must never
 appear in this one's view. The TMS's own timeline is fetched live into the
@@ -529,3 +552,63 @@ console next to ours.
   the turn budget. Unconfirmed ones (`unknown`) and opt-outs the TMS has not
   confirmed are retried by the scheduler tick with the same key; at scale this
   becomes a proper retry queue over the same ledger rows.
+
+## 11. Data model
+
+One SQLite file (`DATABASE_PATH`) in WAL mode, created on startup by
+`app/db.py` (`CREATE TABLE IF NOT EXISTS`). The TMS stays the system of record
+for shipments. This database is the agent's memory (conversation state), a
+cache of NDRs and the audit trail. Every NDR, conversation, timeline event,
+write-back and opt-out carries `tenant` (`sha256(api_key)[:12]`), because each
+TMS key is a separate client environment, and the sandbox gives every key the
+same AWBs and phone numbers. Messages are scoped by their conversation.
+
+```
+tenants ──< ndrs ──< conversations ──< messages
+                          │  └──────< timeline_events >── (also keyed by awb)
+                          └──────────< writebacks       (one row per idempotency key)
+optouts  (tenant, phone_hash)        kv  (poller cursor, webhook registration, shipment snapshots)
+```
+
+| Table | Key | Main columns | Written by | Read by |
+|---|---|---|---|---|
+| `tenants` | `tenant` | `api_key`, `name` | eval hook, poller, simulate | write-back (key for the tenant), console |
+| `ndrs` | `ndr_id` | `awb`, `tenant`, `brand`, `reason_code`, `payment_mode`, `cod_amount`, `customer_name`, `phone`, `preferred_language`, `address_json`, `source` | ingest (poll / webhook / eval / sandbox / manual) | engine (opening message, read-backs), console |
+| `conversations` | `id` | `ndr_id`, `awb`, `tenant`, `channel` (web/eval; `voice` is reserved: a call stays on its web conversation), `language`, `state`, `slots_json` (collected slot/address, pending re-attempt), `status`, `mode` (bot/human), `assigned_to`, `outcome`, `outcome_json`, `reminder_count`, timestamps, LLM token and cost counters, `outbound_messages` | engine, ops actions, voice callbacks | engine, console, metrics |
+| `messages` | `id` | `conversation_id`, `sender` (customer/bot/agent/system), `text`, `meta_json` | engine, desk agents, voice callbacks | chat UI, console |
+| `timeline_events` | `id` | `awb`, `tenant`, `conversation_id`, `type` (see §9), `detail_json`, `actor` | engine, write-back, voice, ops | console timeline (M4), metrics, voice (menu day, CallSid check, call limit) |
+| `writebacks` | `idempotency_key` | `awb`, `tenant`, `action`, `payload_json`, `status` (pending/succeeded/rejected/failed/unknown), `attempts`, `last_error`, `response_json` | `writeback.perform` | key choice for retries, scheduler retries, console, metrics |
+| `optouts` | (`tenant`, `phone_hash`) | `awb` (where the STOP was sent), `created_at` | STOP handling | every outbound path (chat, reminders, desk, voice) |
+| `kv` | `k` | `v` | poller, webhook registration, write-back (`shipment:{tenant}:{awb}` snapshots) | poller, write-back pre-checks |
+
+Notes:
+
+- **Phone numbers in `optouts` are hashed.** The raw NDR phone sits only in
+  `ndrs`, a shipment snapshot in `kv` can hold the current address, and logs
+  are redacted.
+- **`tenants.api_key`** is kept so that background work (scheduler retries,
+  console writes) can act for the right tenant. It's never logged; only the
+  hash is used in keys and views.
+- **On the free Render plan** the file isn't persistent (no disk). A reset
+  loses conversation history and console metrics, never correctness:
+  idempotency keys are derived from the outcome, and shipment state is read
+  back from the TMS.
+
+## 12. Trade-offs
+
+| Decision | What we gain | What it costs |
+|---|---|---|
+| Rules decide, the LLM only parses; replies are templates | No invented promises; predictable, testable replies; ≈₹0.57 per rescue | Replies are less flexible; every new phrasing or language needs template and lexicon work |
+| Rules first, Claude only as fallback | Near-zero LLM cost and latency; works with no API key | Rules need a held-out red-team to avoid overfitting to the samples; the long tail depends on the fallback |
+| Confirm before every write | No wrong bookings, so no courier penalties | One extra turn per outcome; some customers drop before saying "yes" |
+| Outcome-derived idempotency keys, ledger, read-back | 0 double bookings under lost responses and 500s | More code paths (stale-replay detection, `:r{n}` keys); extra TMS reads on unknown outcomes |
+| A slot change after booking is confirmed and written again | The customer's latest choice always wins | The TMS timeline shows two `REATTEMPT_SCHEDULED` events for one shipment |
+| 25-second turn budget, then "being confirmed" + background retry | Graders and customers get a timely, truthful reply | A few writes settle after the reply; the scheduler must keep retrying them |
+| Rate limiter at 24/min with a 25% reserve for customer writes | Customers never wait behind polling or console browsing | Polling a full 2,000-NDR backlog takes longer |
+| Poll as the source of truth; webhook as fast path | No missed NDRs when the webhook drops events | Up to one poll interval of extra latency when the webhook misses |
+| SQLite in a single container | Zero infrastructure; one file; easy to inspect | One replica only; the free plan resets it; Postgres needed to scale out |
+| PII masked, and no LLM on address turns | No phone numbers or addresses in third-party AI logs | Address parsing must be fully rule-based |
+| Per-tenant opt-outs | One grader's STOP never silences another tenant's customer | A real customer must opt out once per client environment |
+| Optional `OPS_TOKEN` (shared secret) | A public URL doesn't expose the console, and grader hooks stay open | No per-agent accounts or roles; production would use SSO |
+| Voice: demo number only, `VOICE_MAX_CALLS_PER_HOUR` | Safe public demo: no calls to fake NDR numbers, no runaway Twilio spend | Reviewers can't receive the call themselves on a trial account |
+| Unsigned Twilio trial callbacks accepted by CallSid | Voice works on a free trial account | Weaker than a signature; limited to calls this server placed for that conversation within 15 minutes |

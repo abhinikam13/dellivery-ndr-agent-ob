@@ -19,16 +19,23 @@ confirm, and shows everything to the NDR desk in a live ops console. A desk
 agent can take over any conversation, or have the agent phone the customer
 with a voice menu.
 
-> Built by **Abhishek Nikam** for the **India AI Open, Round 2 (forward deployed engineer
-> build)**: a 5-day simulated placement with Dellivery, a logistics company,
-> integrating with their TMS sandbox.
+> Built by **Abhishek Nikam** for the **India AI Open, Round 2** (forward deployed engineer build), integrating with Dellivery's TMS sandbox.
 
 **Live deployment:** <https://dellivery-ndr-rescue-tqze.onrender.com>
 (free plan: the first request after about 15 idle minutes can take up to a minute)
 
-- **Ops console** (`/console`): protected by an access token. Hackathon
-  reviewers received access separately. Anyone else can explore the console
-  by [running the project locally](#run-it-locally), where no token is needed.
+### Test login
+
+| What | Value |
+|---|---|
+| Ops console | <https://dellivery-ndr-rescue-tqze.onrender.com/console?token=ndr-demo-b3ebc5942de4> |
+| Console token (`OPS_TOKEN`) | `ndr-demo-b3ebc5942de4` (paste it on the lock screen if you open `/console` directly) |
+| Desk agent name | any name, e.g. `Reviewer` (typed in the console's top bar; recorded on every action) |
+
+In the console, click **Simulate NDR** to create a failed delivery and open the
+customer's chat, then reply as the customer. The data is sandbox data with fake
+customers. **Call customer** rings the project's own verified test phone, not
+yours, and is limited to a few calls per hour.
 - **Try it without the token:** get a free TMS sandbox key (no sign-up) and
   talk to the live agent in three `curl` commands. See
   [Grader endpoints](#grader-endpoints).
@@ -42,7 +49,7 @@ with a voice menu.
 | Outcome accuracy on the 300 public sample conversations ([data/sample_conversations.jsonl](data/sample_conversations.jsonl), 4 languages; the agent was developed against this set) | **100%** (300/300); reply language correct in 100%. Reproduce with `python -m eval.run_eval` |
 | Same run with injected TMS failures (500s, lost write responses, 429s) | **100%**, with **0 double bookings** |
 | Cost per rescued shipment (rules-first parsing, channel cost included) | **≈₹0.57** (varies slightly with the calendar), against the client's ₹10 ceiling ([docs/discovery.md](docs/discovery.md)) |
-| Automated tests | **1,445** passing, no network needed |
+| Automated tests | **1,448** passing, no network needed |
 | Live end-to-end check against the real TMS sandbox | **6/6** scenarios pass, locally and on the deployment |
 | Outbound voice call (Twilio trial account) | Tested end to end on the deployment: menu, key press, re-attempt written to the TMS. On a trial account, demo calls ring one verified test phone, not the caller's own |
 
@@ -67,6 +74,28 @@ Requirement IDs follow the hackathon brief: **M** = must-have, **G** = good-to-h
 | **G1** Evaluation harness | 300 sample conversations, accuracy, and ₹ per rescued shipment, with optional chaos | [eval/](eval/) |
 | **G2** Per-brand config | Tone, allowed actions and languages per brand | [config/brands.yaml](config/brands.yaml) |
 | **Bonus** | Replies in Devanagari and Tamil script, pincode serviceability check, outbound voice call | templates, `check_pincode`, [app/voice.py](app/voice.py) |
+
+---
+
+## Feature status
+
+| Feature | Status | Notes |
+|---|---|---|
+| M1 Discovery note | ✅ Done | [docs/discovery.md](docs/discovery.md) |
+| M2 TMS client (retries, backoff, rate limit, pagination, idempotent writes) | ✅ Done | Tested with injected 500s, lost responses and 429s |
+| M3 Conversation agent in English, Hindi, Hinglish, Tamil | ✅ Done | Also understands Tanglish (Tamil in English letters) and replies in Tamil script |
+| M3 Structured outcome, confirmation, one reminder, polite close | ✅ Done | Re-attempt, address update, prepaid switch, return (RTO), opt-out, hand-off |
+| M4 Write-back and per-shipment timeline | ✅ Done | Every step shown in the console timeline |
+| M5 Ops console: live list, filters, conversation view, takeover, metrics | ✅ Done | Live updates; desk writes to the TMS |
+| M6 PII masking, no promises, STOP opt-out | ✅ Done | Waiver wording is blocked in English and Hinglish only |
+| G1 Evaluation harness with ₹ per rescued shipment | ✅ Done | 300 conversations, normal and chaos |
+| G2 Per-brand config | ✅ Done | Tone, allowed actions, languages |
+| Bonus: replies in Devanagari and Tamil script | ✅ Live | |
+| Bonus: pincode serviceability check | ✅ Live | Checked with the TMS before an address is written |
+| Bonus: outbound voice call (Twilio) | ✅ Live | Trial account: calls ring one verified test phone; max calls per hour |
+| Claude fallback parser | ⚠️ Built, optional | Unit-tested with a mocked API; all reported results use the rules engine |
+| Real WhatsApp Business channel | ❌ Not built | Out of scope: the brief asks for a WhatsApp-style web chat; the engine is channel-agnostic |
+| Address sent in two pieces (house number, then street) | ⚠️ Partial | The street can be saved as the landmark; the read-back lets the customer correct it |
 
 ---
 
@@ -141,6 +170,7 @@ The main settings are below. Every variable is documented in [.env.example](.env
 | `TMS_TURN_BUDGET_SECONDS` | `25` | Time limit for all TMS work for one customer message |
 | `WEBHOOK_SECRET` | – | If set, `POST /webhooks/tms` must carry it in `X-Webhook-Secret` |
 | `VOICE_ENABLED`, `TWILIO_*`, `PUBLIC_BASE_URL` | off | Outbound voice call; see [Outbound voice call](#outbound-voice-call) |
+| `VOICE_MAX_CALLS_PER_HOUR` | `5` | Cap on voice calls per rolling hour (console and automatic together); `0` = no limit |
 
 ---
 
@@ -237,6 +267,8 @@ isn't tuned only to the samples.
   serialised.
 - **Protected console.** When `OPS_TOKEN` is set, the console and ops API
   require it. The grader endpoints, customer chat links and health check stay open.
+  The demo token above is public on purpose; it only reaches sandbox data, and
+  voice calls are capped by `VOICE_MAX_CALLS_PER_HOUR`.
 
 ---
 
@@ -298,7 +330,8 @@ On Render, choose **New → Blueprint** with this repository and set
 `TMS_API_KEY`. The blueprint:
 - turns on the grader endpoints;
 - keeps background polling off;
-- generates a random `OPS_TOKEN` for the console.
+- generates a random `OPS_TOKEN` for the console. (The live demo replaced it with
+  the public demo token shown under [Test login](#test-login).)
 
 Any container host works the same way: run one container and expose `$PORT`.
 
@@ -328,6 +361,31 @@ managed database.
   phone number. **Simulate NDR** gives each demo customer its own fake number,
   so one STOP doesn't silence the rest.
 - **Voice on a trial account** can only call verified numbers.
+
+---
+
+## AI usage log
+
+This project was built with AI assistance, and the app itself can optionally call an LLM.
+
+**During development**, Abhishek led the project and used **Claude Code** (Anthropic's AI coding agent) as a pair programmer to implement it:
+
+| Area | Abhishek (author) | Claude Code (AI) |
+|---|---|---|
+| Planning | Owned the implementation plan: started from the brief's requirements and reference architecture, set scope and build order, and approved each phase before it started | Drafted ARCHITECTURE.md and the modules to that plan |
+| Product decisions | Made every product call: confirm before every write, re-confirm a slot change after booking, the 25-second turn budget, the Render free plan, a public demo login with a voice-call cap | Implemented them and explained the options and trade-offs |
+| Code reviews | Asked for a review of each part (TMS client, conversation agent, safety, ops console, docs) and decided which findings to fix | Ran the reviews and red-team tests and reported findings with evidence |
+| Testing | Tested manually in the console and chat, and found real bugs this way: address-change requests, a slot-and-address message, the demo opt-out bleed, wording issues | Wrote the automated tests (unit, end-to-end, held-out conversations, browser UI tests) and fixed the bugs found |
+| Twilio voice | Solved the Twilio integration: set up the account, ran every live call, and pulled the Render logs (`403`, then `signature header present=False`) that pinpointed each failure, through to a working call | Turned each finding into a code fix (trial-safe call request, unsigned-callback check, clearer errors) |
+| Deployment | Deployed on Render, configured the environment and ran the live checks | Wrote the Dockerfile and Render blueprint, and diagnosed deploy issues from logs |
+
+Every change was verified before committing: the full test suite (1,448 tests), the 300-conversation eval
+(normal and chaos) and live checks against the real TMS sandbox.
+
+**At runtime**, the agent is rules-first. Claude (`claude-opus-5-5`) is an optional fallback parser for
+messages the rules can't understand. It only extracts structured fields; it never writes a reply. Customer
+PII is masked before every call, and address turns are never sent. The eval results were produced with
+`LLM_MODE=off`, and the live deployment runs without an Anthropic API key, so the fallback is off there too.
 
 ---
 

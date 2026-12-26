@@ -662,3 +662,47 @@ def test_unsigned_callbacks_are_refused_unless_they_name_our_recent_call(voice_a
     later = db.now_utc() + timedelta(seconds=voice_api.CALL_SID_VALID_SECONDS + 60)
     monkeypatch.setattr(db, "now_utc", lambda: later)
     assert voice_app.post(menu, data=_trial_form()).status_code == 403
+
+
+async def test_calls_are_capped_per_rolling_hour(voice_env, monkeypatch):
+    """A public demo login cannot ring the demo phone over and over: N calls per hour, then refused."""
+    monkeypatch.setattr(settings, "voice_max_calls_per_hour", 2)
+    twilio = FakeTwilio()
+    convs = [make_conversation() for _ in range(3)]
+    for conv in convs[:2]:
+        assert (await voice.place_call(conv, db.get_ndr(conv["ndr_id"]), transport=twilio.transport))["placed"]
+    third = await voice.place_call(convs[2], db.get_ndr(convs[2]["ndr_id"]), transport=twilio.transport)
+    assert third == {"placed": False, "reason": "rate_limited"} and len(twilio.requests) == 2
+
+    later = db.now_utc() + timedelta(minutes=61)  # the window rolls: an hour later calls are allowed again
+    monkeypatch.setattr(db, "now_utc", lambda: later)
+    assert voice.calls_in_last_hour() == 0
+
+    monkeypatch.setattr(db, "now_utc", lambda: later - timedelta(minutes=61))
+    monkeypatch.setattr(settings, "voice_max_calls_per_hour", 0)  # 0 = no limit
+    assert (await voice.place_call(convs[2], db.get_ndr(convs[2]["ndr_id"]), transport=twilio.transport))["placed"]
+
+
+def test_ops_call_endpoint_answers_429_when_the_hourly_limit_is_reached(voice_app, add_ndr, monkeypatch):
+    monkeypatch.setattr(settings, "voice_max_calls_per_hour", 1)
+    first, second = _eval_conversation(voice_app, add_ndr()), _eval_conversation(voice_app, add_ndr())
+    assert voice_app.post(f"/api/ops/conversations/{first}/call", json={"agent": "fatima"}).json()["placed"]
+    resp = voice_app.post(f"/api/ops/conversations/{second}/call", json={"agent": "fatima"})
+    assert resp.status_code == 429 and "VOICE_MAX_CALLS_PER_HOUR" in resp.json()["detail"]
+    assert len(voice_app.twilio.requests) == 1
+
+
+async def test_simultaneous_calls_cannot_exceed_the_hourly_cap(voice_env, monkeypatch):
+    monkeypatch.setattr(settings, "voice_max_calls_per_hour", 1)
+    posted = []
+
+    async def slow_twilio(request: httpx.Request) -> httpx.Response:
+        posted.append(request)
+        await asyncio.sleep(0.05)  # both calls are in flight at once
+        return httpx.Response(201, json={"sid": f"CA{len(posted):032d}", "status": "queued"})
+
+    a, b = make_conversation(), make_conversation(awb="DLVVOICE0002")
+    results = await asyncio.gather(
+        voice.place_call(a, db.get_ndr(a["ndr_id"]), transport=httpx.MockTransport(slow_twilio)),
+        voice.place_call(b, db.get_ndr(b["ndr_id"]), transport=httpx.MockTransport(slow_twilio)))
+    assert sorted(r["placed"] for r in results) == [False, True] and len(posted) == 1

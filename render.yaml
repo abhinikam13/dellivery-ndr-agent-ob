@@ -2,7 +2,7 @@
 # Deploy: Render dashboard -> New -> Blueprint -> this repo. Secrets marked
 # `sync: false` are prompted for on first deploy and never stored in git.
 #
-# Free plan trade-offs (see README "Deploy"):
+# Free plan trade-offs (see README "Deployment"):
 #   * No persistent disk: the SQLite file lives on the container's own disk and
 #     is reset on every redeploy or restart. The TMS (the system of record the
 #     graders check) is unaffected, and idempotency keys are derived from the
@@ -37,7 +37,7 @@ services:
       - key: PUBLIC_BASE_URL
         sync: false          # e.g. https://dellivery-ndr-rescue.onrender.com (webhook registration, Twilio callbacks)
       - key: OPS_TOKEN
-        generateValue: true  # console / ops API secret: copy it from the Environment tab into the submission
+        generateValue: true  # console / ops API secret (the public demo overrides it in the dashboard with the README's test token)
       - key: WEBHOOK_SECRET
         sync: false          # optional: required on POST /webhooks/tms when set
       # Demo deploy: graders drive conversations through /api/eval; the poller would fill the console
@@ -62,7 +62,7 @@ services:
         value: "25"
       # Outbound voice call (bonus; see README "Outbound voice call"). Set to "true" in the
       # Environment tab once the Twilio values and PUBLIC_BASE_URL are in place. `sync: false`
-      # keeps Blueprint syncs from resetting it. Unset or anything but "true" means off.
+      # keeps Blueprint syncs from resetting it. Unset, empty or anything but true/1/yes/on means off.
       - key: VOICE_ENABLED
         sync: false
       - key: TWILIO_ACCOUNT_SID

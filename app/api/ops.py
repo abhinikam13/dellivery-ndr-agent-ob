@@ -213,7 +213,8 @@ async def call_customer(conversation_id: str, body: AgentBody) -> dict[str, Any]
     """Place the outbound voice call (Twilio) for this conversation now.
 
     Returns ``{"placed": true, "sid"}`` or ``{"placed": false, "reason", "message"}``.
-    409 when the customer opted out; 503 when voice is disabled or not configured.
+    409 when the customer opted out; 429 when the hourly call limit (VOICE_MAX_CALLS_PER_HOUR) is
+    reached; 503 when voice is disabled or not configured.
     """
     conv = _conversation_or_404(conversation_id)
     if _suppressed(conv):
@@ -231,6 +232,8 @@ async def call_customer(conversation_id: str, body: AgentBody) -> dict[str, Any]
         raise HTTPException(status_code=409, detail="the customer opted out: no calls or messages")
     if reason in ("disabled", "not_configured", "no_public_url"):
         raise HTTPException(status_code=503, detail=_VOICE_REASONS[reason])
+    if reason == "rate_limited":
+        raise HTTPException(status_code=429, detail=_VOICE_REASONS[reason])
     if reason.startswith("twilio_http_"):
         return {**result, "message": _twilio_message(result)}
     return {**result, "message": _VOICE_REASONS.get(reason, f"the call was not placed ({reason})")}
@@ -299,6 +302,7 @@ _VOICE_REASONS = {
                      "(Twilio fetches the call menu and posts key presses there; localhost is unreachable)",
     "no_valid_date": "no bookable delivery day to offer on the call",
     "network_error": "Twilio could not be reached; try again",
+    "rate_limited": "the demo allows only a few voice calls per hour (VOICE_MAX_CALLS_PER_HOUR); try again later",
     "unknown_conversation": "conversation not found",
 }
 

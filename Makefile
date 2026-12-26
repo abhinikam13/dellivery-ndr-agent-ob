@@ -10,8 +10,8 @@ install:          ## install runtime + dev dependencies
 test:             ## unit tests (no network, no API keys)
 	$(PYTHON) -m pytest -q
 
-run:              ## local server with eval hooks on
-	EVAL_HOOKS_ENABLED=true $(PYTHON) -m uvicorn app.main:app --reload --port $(PORT)
+run:              ## local server with eval hooks on (reads .env if present)
+	EVAL_HOOKS_ENABLED=true $(PYTHON) -m uvicorn app.main:app --reload --port $(PORT) $(if $(wildcard .env),--env-file .env)
 
 eval:             ## 300 gold conversations against the fake TMS
 	$(PYTHON) -m eval.run_eval

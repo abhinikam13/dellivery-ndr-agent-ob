@@ -113,6 +113,9 @@ class Settings:
     # Sandbox phones are fake; every call is routed to this verified number in demos.
     voice_demo_to_number: str = field(default_factory=lambda: _phone("VOICE_DEMO_TO_NUMBER"))
     voice_enabled: bool = field(default_factory=lambda: _bool("VOICE_ENABLED", False))
+    # At most this many calls are placed per rolling hour (console and automatic calls together), so a
+    # public demo login cannot ring the demo phone over and over or use up the Twilio credit. 0 = no limit.
+    voice_max_calls_per_hour: int = field(default_factory=lambda: _int("VOICE_MAX_CALLS_PER_HOUR", 5))
 
     @property
     def llm_enabled(self) -> bool:

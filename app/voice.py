@@ -23,8 +23,10 @@ Devanagari far better than Roman Hindi.
 """
 from __future__ import annotations
 
+import asyncio
 import logging
 import re
+import weakref
 from datetime import date, timedelta
 from urllib.parse import quote
 from xml.sax.saxutils import escape, quoteattr
@@ -159,6 +161,27 @@ def _twilio_error(resp: httpx.Response) -> tuple[int | None, str]:
     return (code if isinstance(code, int) else None), masked
 
 
+# One call at a time per event loop: the hourly cap is checked and the call recorded under this lock,
+# so two clicks (or a click and a scheduler hand-off) at the same moment cannot both slip past the cap.
+_CALL_LOCKS: "weakref.WeakKeyDictionary[asyncio.AbstractEventLoop, asyncio.Lock]" = weakref.WeakKeyDictionary()
+
+
+def _call_lock() -> asyncio.Lock:
+    loop = asyncio.get_running_loop()
+    lock = _CALL_LOCKS.get(loop)
+    if lock is None:
+        lock = _CALL_LOCKS[loop] = asyncio.Lock()
+    return lock
+
+
+def calls_in_last_hour() -> int:
+    """Calls placed in the last 60 minutes, across all conversations and tenants."""
+    since = (db.now_utc() - timedelta(hours=1)).isoformat(timespec="milliseconds").replace("+00:00", "Z")
+    row = db.query_one("SELECT COUNT(*) AS n FROM timeline_events WHERE type='VOICE_CALL_PLACED' AND created_at >= ?",
+                       (since,))
+    return int(row["n"]) if row else 0
+
+
 async def place_call(conversation: dict | str, ndr: dict | None = None, *,
                      transport: httpx.AsyncBaseTransport | None = None) -> dict:
     """Ring the customer with the voice menu for `conversation`.
@@ -187,6 +210,15 @@ async def place_call(conversation: dict | str, ndr: dict | None = None, *,
     if (conversation.get("status") == "opted_out"
             or db.is_opted_out(_customer_phone(ndr), conversation.get("tenant") or "")):
         return {"placed": False, "reason": "opted_out"}
+    async with _call_lock():
+        if calls_in_last_hour() >= settings.voice_max_calls_per_hour > 0:
+            return {"placed": False, "reason": "rate_limited"}
+        return await _dial(conversation, ndr, sid, token, transport)
+
+
+async def _dial(conversation: dict, ndr: dict, sid: str, token: str,
+                transport: httpx.AsyncBaseTransport | None) -> dict:
+    """Create the Twilio call and record VOICE_CALL_PLACED (caller holds the call lock)."""
     day = menu_day()
     if day is None:
         return {"placed": False, "reason": "no_valid_date"}
