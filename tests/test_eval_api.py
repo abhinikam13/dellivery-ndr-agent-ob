@@ -149,7 +149,8 @@ def test_new_slot_after_resolution_is_a_new_confirmed_write(api, add_ndr, fake_t
     cid, _ = start(api, ndr["awb"])
     say(api, cid, "Please come tomorrow evening")
     say(api, cid, "Yes, correct")
-    assert "already" in say(api, cid, "Thank you")[0]
+    assert "All done" in say(api, cid, "Thank you")[0]
+    assert say(api, cid, "ok") == []  # an acknowledgement after the wrap-up gets no reply
     assert fake_tms.count_events(ndr["awb"], "REATTEMPT_SCHEDULED") == 1
 
     say(api, cid, "Can you come in the morning instead?")
@@ -283,6 +284,18 @@ def test_rto_after_confirmation(api, add_ndr, fake_tms, turns, reason) -> None:
     assert fake_tms.shipment(ndr["awb"])["status"] == "RTO_CONFIRMED"
     assert committed(fake_tms, ndr["awb"], "rto")[0].payload["reason"] == reason
     assert db.get_conversation(cid)["outcome"] == "rto"
+
+
+def test_after_a_return_the_wrap_up_does_not_invite_a_new_day(api, add_ndr, fake_tms) -> None:
+    ndr = add_ndr("CUSTOMER_REFUSED")
+    cid, _ = start(api, ndr["awb"])
+    say(api, cid, "I never ordered this. Cancel it.")
+    say(api, cid, "Yes, correct")
+    wrap_up = say(api, cid, "ok thanks")
+    assert "returned to the seller" in wrap_up[0] and "new day" not in wrap_up[0]
+    assert say(api, cid, "ok") == []
+    assert "returned to the seller" in say(api, cid, "what about my money?")[0]  # one hint: already_rto
+    assert say(api, cid, "hello?") == []
 
 
 def test_no_reattempt_is_booked_after_rto(api, add_ndr, fake_tms) -> None:

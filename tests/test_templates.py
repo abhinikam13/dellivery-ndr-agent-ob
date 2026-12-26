@@ -187,6 +187,9 @@ def test_kwargs_appear_in_output(lang):
     assert kw["ops_contact"] in render("writeback_failed", lang, **kw)
     assert "Wed, 23 Dec / Thu, 24 Dec / Fri, 25 Dec" in render("ask_date_and_slot", lang, **kw)
     assert kw["summary"] in render("already_done", lang, **kw)
+    assert kw["summary"] in render("all_set", lang, **kw)
+    assert kw["summary"] in render("after_done_hint", lang, **kw)
+    assert kw["ops_contact"] in render("all_set_rto", lang, **kw)
     assert "Fri, 25 Dec" in render("date_sunday", lang, date="Sun, 27 Dec", proposal="Fri, 25 Dec")
 
 

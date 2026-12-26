@@ -683,6 +683,40 @@ _TEMPLATES: dict[str, dict[str, _Text]] = {
         "hinglish": "Ye pehle hi ho chuka hai[[: {summary}]]. Aur koi madad chahiye?",
         "ta": "இது ஏற்கனவே முடிந்துவிட்டது[[: {summary}]]. வேறு ஏதாவது உதவி தேவையா?",
     },
+    # After a resolution the chat can't be locked (WhatsApp always lets the customer type), so the bot
+    # stops answering instead: one wrap-up line for the first reply that asks for nothing new, then
+    # silence for "ok" / "thanks"; an unclear message gets one `after_done_hint`, never a loop.
+    "all_set": {
+        "en": "All done[[: {summary}]]. If you need to change anything, just send the new day or address here.",
+        "hi": "सब हो गया है[[: {summary}]]। कुछ बदलना हो तो नया दिन या पता यहीं भेज दें।",
+        "hinglish": "Sab ho gaya hai[[: {summary}]]. Kuch badalna ho toh naya din ya address yahin bhej dijiye.",
+        "ta": "எல்லாம் முடிந்துவிட்டது[[: {summary}]]. ஏதாவது மாற்ற வேண்டுமென்றால், புதிய நாள் அல்லது முகவரியை "
+        "இங்கேயே அனுப்புங்கள்.",
+    },
+    # The same wrap-up after a return to seller: nothing can be re-booked, so no invitation to change.
+    "all_set_rto": {
+        "en": "All done: the parcel is being returned to the seller. Thank you![[ For anything else, call "
+        "{ops_contact}.]]",
+        "hi": "सब हो गया है: पार्सल सेलर को वापस भेजा जा रहा है। धन्यवाद![[ और किसी मदद के लिए {ops_contact} पर "
+        "कॉल करें।]]",
+        "hinglish": "Sab ho gaya hai: parcel seller ko wapas bheja ja raha hai. Shukriya![[ Aur kisi madad ke "
+        "liye {ops_contact} par call kijiye.]]",
+        "ta": "எல்லாம் முடிந்துவிட்டது: பார்சல் விற்பனையாளருக்குத் திருப்பி அனுப்பப்படுகிறது. நன்றி![[ வேறு "
+        "உதவிக்கு {ops_contact} அழையுங்கள்.]]",
+    },
+    # An unclear message after the wrap-up ("will the courier call first?"): answered once, so a real
+    # question is never ignored, but the bot doesn't repeat itself to every message.
+    "after_done_hint": {
+        "en": "Sorry, I didn't get that. Your request is already done[[: {summary}]]. To change it, send the new "
+        "day or address, or ask to talk to our team.",
+        "hi": "माफ़ कीजिए, बात समझ नहीं आई। आपका अनुरोध पूरा हो चुका है[[: {summary}]]। बदलना हो तो नया दिन या "
+        "पता भेजें, या हमारी टीम से बात करनी हो तो बताइए।",
+        "hinglish": "Sorry, baat samajh nahi aayi. Aapki request ho chuki hai[[: {summary}]]. Badalna ho toh "
+        "naya din ya address bhejiye, ya hamari team se baat karni ho toh bataiye.",
+        "ta": "மன்னிக்கவும், புரியவில்லை. உங்கள் கோரிக்கை ஏற்கனவே முடிந்துவிட்டது[[: {summary}]]. மாற்ற "
+        "வேண்டுமென்றால் புதிய நாள் அல்லது முகவரியை அனுப்புங்கள், அல்லது எங்கள் குழுவுடன் பேச வேண்டுமென்றால் "
+        "சொல்லுங்கள்.",
+    },
     # "hi" / "who is this?" / "is this a scam?": say who we are and what we need.
     "who_we_are": {
         "en": "This is Dellivery, the delivery partner for your[[ {brand}]] order. Our courier couldn't "

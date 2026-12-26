@@ -1,6 +1,6 @@
 # NDR agent evaluation (rules only, clean TMS)
 
-Generated 2026-12-26T16:56:01+00:00 over 300 gold conversations in 6.9s.
+Generated 2026-12-26T20:01:29+00:00 over 300 gold conversations in 7.0s.
 
 | Metric | Value |
 |---|---|
@@ -10,8 +10,8 @@ Generated 2026-12-26T16:56:01+00:00 over 300 gold conversations in 6.9s.
 | Double-booked shipments | 0 |
 | Rescued shipments | 183 |
 | LLM cost | $0.0000 (₹0.00) |
-| Outbound messages | 867 (₹104.04) |
-| ₹ per rescued shipment | ₹0.57 |
+| Outbound messages | 820 (₹98.40) |
+| ₹ per rescued shipment | ₹0.54 |
 | TMS requests / lost responses / replays | 330 / 0 / 0 |
 
 ## Per gold action

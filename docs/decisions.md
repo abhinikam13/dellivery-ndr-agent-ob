@@ -20,7 +20,7 @@ the system works; this file explains *why* it is built that way.
 | 9 | PII is masked before the LLM, and address turns never reach the LLM | Legal: no phones or addresses in third-party AI logs |
 | 10 | STOP is a grammar, works in every mode, and is retried until the TMS has it | Opt-out is a legal requirement, not a feature |
 | 11 | Promise guard on bot *and* human-agent messages | The brand gets billed for whatever anyone promises |
-| 12 | Rules first, Claude as fallback | About ₹0.57 per rescued shipment (about ₹0.8 with Claude on, ₹6.6 at worst) against a ₹10 budget |
+| 12 | Rules first, Claude as fallback | About ₹0.54 per rescued shipment (about ₹0.8 with Claude on, ₹6.6 at worst) against a ₹10 budget |
 | 13 | Opt-out suppression per tenant | Sandbox tenants share customer phone numbers |
 | 14 | Red-team with held-out conversations, not just the public samples | 300/300 on the samples hid a 50% failure rate on unseen phrasing |
 | 15 | Our own SQLite database is the agent's memory; the TMS stays the system of record | The TMS knows shipments, not chats, and allows only 30 requests a minute |
@@ -113,7 +113,9 @@ event to the timeline.
 twice because of a retry. A customer changing their mind is not a duplicate;
 refusing it would deliver at a time we know is wrong. Guard rails:
 - A change message on its own writes nothing; only a fresh yes does.
-- A plain "yes" or a restatement after booking gets "already done", with no write.
+- A plain "yes" or a restatement after booking is never written again. The first one gets a single wrap-up
+  line ("All done: ... If you need to change anything, just send the new day or address here"); later ones get
+  no reply, because a WhatsApp chat can't be locked and repeating "already done" to every "ok" is a loop.
 - Each change has its own key, so a retried yes for the *same* change is still deduplicated.
 - The TMS always ends on the customer's latest confirmed slot.
 
@@ -228,7 +230,7 @@ needed above ₹10. Most customer messages are short and formulaic.
 free. Claude (`claude-opus-5-5`, low effort, JSON schema output) is called only
 when the rules return "unknown", have low confidence, or miss a field they were expecting.
 
-**Evidence.** ₹0.54–0.57 per rescued shipment on the 300 sample conversations (it varies slightly with how many Sundays fall in the window),
+**Evidence.** About ₹0.54 per rescued shipment on the 300 sample conversations (it varies slightly with how many Sundays fall in the window),
 including a WhatsApp-style channel cost per message.
 
 **What happens to the cost when Claude is switched on?** It stays well under
@@ -251,7 +253,7 @@ customer messages per rescued shipment.**
 
 | Scenario | Claude calls per rescued shipment | Total ₹ per rescued shipment |
 |---|---|---|
-| Rules only (today) | 0 | ₹0.54–0.57 |
+| Rules only (today) | 0 | about ₹0.54 |
 | Realistic: rules miss about 1 message in 13 (3 of 40 on our last fresh batch) | about 0.2 | **about ₹0.8** |
 | Worst case: *every* customer message goes to Claude | 2.7 | **about ₹3.8** |
 | Worst case with heavy thinking (1,000 output tokens per call) | 2.7 | **about ₹6.6** |
@@ -307,7 +309,7 @@ seen.
    type, 429 storms, duplicate and concurrent messages), PII in prompts and
    logs, and the ops console.
 
-**Result.** 1,448 automated tests; 100% on the public samples with 0 double
+**Result.** 1,467 automated tests; 100% on the public samples with 0 double
 bookings under chaos; 6/6 scenarios pass on the live TMS sandbox.
 
 **Remaining risk, stated plainly.** Rules can still miss phrasing nobody

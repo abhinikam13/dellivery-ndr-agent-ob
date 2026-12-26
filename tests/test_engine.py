@@ -161,7 +161,7 @@ async def test_two_concurrent_yes_messages_write_once(add_ndr, fake_tms) -> None
     first, second = await asyncio.gather(say(cid, "Yes"), say(cid, "Yes"))
     assert fake_tms.count_events(ndr["awb"], "REATTEMPT_SCHEDULED") == 1
     assert len(fake_tms.writes_for(ndr["awb"], committed_only=False)) == 1
-    assert any("already" in text for text in first + second)
+    assert any("All done" in text for text in first + second)
 
 
 async def test_cash_not_ready_offers_prepaid_and_yes_switches(add_ndr, fake_tms) -> None:
@@ -385,10 +385,86 @@ async def test_after_booking_a_restating_yes_never_writes_again(add_ndr, fake_tm
     cid = await start(ndr)
     await say(cid, "tomorrow evening")
     await say(cid, "yes")
-    for text in ("yes", "Yes, tomorrow evening", "👍"):
-        await say(cid, text)
-        assert template_keys(cid)[-1] == "already_done"
+    assert await say(cid, "yes") == ["All done: Wed, 23 Dec, evening (4–8pm). If you need to change anything, "
+                                     "just send the new day or address here."]
+    for text in ("Yes, tomorrow evening", "👍", "ok", "thanks", "no", "Thank you so much!", "🙏", "shukriya ji"):
+        assert await say(cid, text) == []  # acknowledgements after the wrap-up get no reply
+    assert template_keys(cid).count("all_set") == 1
+    assert len(events(cid, "WRAP_UP_SENT")) == 1
+    assert len(events(cid, "REPLY_SKIPPED")) == 8
     assert fake_tms.count_events(ndr["awb"], "REATTEMPT_SCHEDULED") == 1
+
+
+async def test_an_unclear_message_after_the_wrap_up_gets_one_hint_not_a_loop(add_ndr, fake_tms) -> None:
+    ndr = add_ndr()
+    cid = await start(ndr)
+    for text in ("tomorrow evening", "yes", "ok"):
+        await say(cid, text)
+    hint = await say(cid, "will the courier call first?")
+    assert template_keys(cid)[-1] == "after_done_hint" and "Wed, 23 Dec" in hint[0]
+    assert await say(cid, "hello??") == []  # answered once; no repeat loop
+    assert await say(cid, "when will he come?") == []
+    assert template_keys(cid).count("after_done_hint") == 1
+
+
+async def test_a_change_after_the_wrap_up_still_works(add_ndr, fake_tms) -> None:
+    ndr = add_ndr()
+    cid = await start(ndr)
+    for text in ("tomorrow evening", "yes", "ok", "thanks"):
+        await say(cid, text)
+    await say(cid, "actually make it morning")
+    assert template_keys(cid)[-1] == "confirm_reattempt"
+    await say(cid, "yes")
+    assert fake_tms.shipment(ndr["awb"])["next_attempt"]["slot"] == "morning"
+    await say(cid, "thanks")
+    assert template_keys(cid)[-1] == "all_set"  # the new booking gets its own wrap-up
+    assert "morning" in db.list_messages(cid)[-1]["text"]
+    assert await say(cid, "ok") == []
+
+
+async def test_asking_for_a_person_or_stop_after_the_wrap_up_still_works(add_ndr, fake_tms) -> None:
+    ndr = add_ndr()
+    cid = await start(ndr)
+    for text in ("tomorrow evening", "yes", "ok"):
+        await say(cid, text)
+    await say(cid, "I want to talk to a human")
+    assert template_keys(cid)[-1] == "human_handoff"
+    ndr = add_ndr()
+    cid = await start(ndr)
+    for text in ("tomorrow evening", "yes", "ok"):
+        await say(cid, text)
+    await say(cid, "stop sending me messages")
+    assert template_keys(cid)[-1] == "opt_out_ack"
+
+
+@pytest.mark.parametrize("text", ["ok", "thanks", "no", "Yes, tomorrow evening", "🙏", "kuch nahi", "ठीक है",
+                                  "நன்றி", "Thank you so much!"])
+def test_acknowledgements_are_recognised(text) -> None:
+    from app.agent.engine import _is_acknowledgement
+    from app.agent.nlu import ParseContext, parse
+    ctx = ParseContext(reason_code="CUSTOMER_NOT_REACHABLE", state="DONE", pending_intent=None, expecting=None,
+                       language_hint="en")
+    assert _is_acknowledgement(text, parse(text, ctx))
+
+
+@pytest.mark.parametrize("text", ["will the courier call first?", "?", "hello?", "my parcel is damaged",
+                                  "call me at 9"])
+def test_questions_and_unclear_messages_are_not_acknowledgements(text) -> None:
+    from app.agent.engine import _is_acknowledgement
+    from app.agent.nlu import ParseContext, parse
+    ctx = ParseContext(reason_code="CUSTOMER_NOT_REACHABLE", state="DONE", pending_intent=None, expecting=None,
+                       language_hint="en")
+    assert not _is_acknowledgement(text, parse(text, ctx))
+
+
+async def test_a_greeting_after_the_booking_does_not_ask_for_a_day_again(add_ndr, fake_tms) -> None:
+    ndr = add_ndr()
+    cid = await start(ndr)
+    for text in ("tomorrow evening", "yes"):
+        await say(cid, text)
+    await say(cid, "hi")
+    assert template_keys(cid)[-1] == "all_set"  # not "When should we deliver?"
+    assert "who_we_are" not in template_keys(cid)[1:]
 
 
 async def test_a_change_after_booking_needs_a_fresh_yes_for_the_new_slot(add_ndr, fake_tms) -> None:
@@ -622,7 +698,7 @@ async def test_a_second_address_change_starts_from_an_empty_address(add_ndr, fak
         await say(cid, text)
     assert fake_tms.count_events(ndr["awb"], "ADDRESS_UPDATED") == 1
     await say(cid, "address update ho gaya, thanks")  # news, not a new request
-    assert template_keys(cid)[-1] == "already_done"
+    assert template_keys(cid)[-1] == "all_set"
     await say(cid, "I want to change the address again")
     assert template_keys(cid)[-1] == "ask_address"
     await say(cid, "House 7, Lane 3, Aundh")

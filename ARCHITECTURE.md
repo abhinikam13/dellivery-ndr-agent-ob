@@ -115,6 +115,15 @@ Whatever the opening, the customer can steer to any outcome. Someone with an
     └── silence           → 1 reminder after REMINDER_AFTER_SECONDS → needs_ops after HANDOFF_AFTER_REMINDER_SECONDS
 ```
 
+**After DONE.** A chat can't be locked (on WhatsApp the customer can always type), so the bot stops answering
+instead of repeating itself (`_after_done`). The first message that asks for nothing new ("ok", "thanks", "hi")
+gets one wrap-up line (`all_set` with what was written; `all_set_rto` after a return, with no invitation to pick a
+day). After that, acknowledgements (yes/no, thanks-words in all four languages, emoji only, a restatement of what
+was written) get no reply (`REPLY_SKIPPED` on the timeline). An unclear message or a question gets one
+`after_done_hint` (how to change the booking or reach the team; `already_rto` after a return), then no reply to
+further unclear messages. A real change (a different day or address) is read back and written after a fresh yes,
+and its own resolution gets a new wrap-up; "talk to a person" and STOP are always handled.
+
 `slots` (JSON) carries the pending intent and the fields collected so far:
 `{"intent": "reattempt"|"address_update"|"prepaid"|"rto", "date": "YYYY-MM-DD", "slot": "morning", "line1": ..., "landmark": ..., "pincode": ..., "city": ..., "pending_reattempt": {"date": ..., "slot": ...}, "rejected_pincodes": [...], "redirects": n, "unknown_count": n}`.
 
@@ -396,7 +405,7 @@ def render(key: str, lang: str, **kw) -> str
 
 Every key exists for `en`, `hi` (Devanagari), `hinglish` (Roman) and `ta`
 (Tamil script). `kw` may include `name`, `brand`, `amount` (COD amount), `date`, `slot`, `line1`,
-`landmark`, `city` (read back as "City: X"), `pincode`, `link`, `ops_contact`, `options`, `proposal` (the bookable day offered instead of a Sunday), `asked` (the Sunday the customer asked for) and `summary` (what was already done).
+`landmark`, `city` (read back as "City: X"), `pincode`, `link`, `ops_contact`, `options`, `proposal` (the bookable day offered instead of a Sunday), `asked` (the Sunday the customer asked for) and `summary` (what was already done, used by `already_done`, `all_set` and `after_done_hint`).
 
 `render` also takes `tone="friendly"|"formal"` (from brand config). The key
 catalogue is in `templates.KEYS`.
@@ -538,7 +547,9 @@ id), and the console shows them in order: `NDR_INGESTED`,
 `HUMAN_TAKEOVER`, `HUMAN_RELEASED`, `CONVERSATION_CLOSED`, `VOICE_CALL_PLACED`,
 `AGENT_MESSAGE_BLOCKED`, `HUMAN_ACTION`, `OUTBOUND_BLOCKED`, `CONVERSATION_REOPENED`,
 `SKIPPED_OPTED_OUT` (started for a suppressed customer, nothing sent), `REATTEMPT_NOTED` (a day given with an address
-change, kept until the address is written) and `REATTEMPT_RESUMED` (that day read back after the address write).
+change, kept until the address is written), `REATTEMPT_RESUMED` (that day read back after the address write),
+`WRAP_UP_SENT` (the one wrap-up line after a resolution) and `REPLY_SKIPPED` (a message after the wrap-up that
+got no reply).
 Every event carries the tenant, and the console shows only the conversation's
 tenant: every TMS key gets the same AWBs, so another grader's booking must never
 appear in this one's view. The TMS's own timeline is fetched live into the
@@ -601,7 +612,7 @@ Notes:
 
 | Decision | What we gain | What it costs |
 |---|---|---|
-| Rules decide, the LLM only parses; replies are templates | No invented promises; predictable, testable replies; ≈₹0.57 per rescue | Replies are less flexible; every new phrasing or language needs template and lexicon work |
+| Rules decide, the LLM only parses; replies are templates | No invented promises; predictable, testable replies; ≈₹0.54 per rescue | Replies are less flexible; every new phrasing or language needs template and lexicon work |
 | Rules first, Claude only as fallback | Near-zero LLM cost and latency; works with no API key | Rules need a held-out red-team to avoid overfitting to the samples; the long tail depends on the fallback |
 | Confirm before every write | No wrong bookings, so no courier penalties | One extra turn per outcome; some customers drop before saying "yes" |
 | Outcome-derived idempotency keys, ledger, read-back | 0 double bookings under lost responses and 500s | More code paths (stale-replay detection, `:r{n}` keys); extra TMS reads on unknown outcomes |

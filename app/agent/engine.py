@@ -748,8 +748,9 @@ async def _respond(turn: _Turn) -> None:
     if intent == "already_paid":
         _payment_claim(turn)
         return
-    if intent == "greeting":
-        # "hi" / "who is this?": say who we are, then repeat what we were waiting for.
+    if intent == "greeting" and not (turn.status == "resolved" and conv["state"] == DONE):
+        # "hi" / "who is this?": say who we are, then repeat what we were waiting for. After a resolution
+        # there is nothing to ask for, so a greeting is handled like any other message (`_after_done`).
         turn.say("who_we_are", brand=turn.brand.display_name)
         if slots.get("intent") and conv["state"] in (COLLECTING, CONFIRMING):
             await _advance(turn, slots["intent"], parsed)
@@ -757,8 +758,10 @@ async def _respond(turn: _Turn) -> None:
 
     if turn.status == "resolved" and conv["state"] == DONE:
         if not _carries_change(turn, parsed):
-            turn.say("already_done", summary=turn.summary())
+            _after_done(turn, parsed)
             return
+        for flag in ("wrapped_up", "hinted_after_done"):
+            slots.pop(flag, None)  # a real change: the next resolution gets its own wrap-up
         slots["intent"] = None  # a new request after the earlier one was written
 
     pending = slots.get("intent")
@@ -796,6 +799,58 @@ async def _respond(turn: _Turn) -> None:
         await _collect(turn, target, parsed)
     else:
         await _without_target(turn, parsed)
+
+
+# Words that only acknowledge ("thanks", "ok bye", "shukriya ji"). The parser reads "ok" and "yes" as
+# affirm and "no" as deny; thanks-words and sign-offs carry no intent of their own.
+_ACK_WORDS = frozenset({
+    "thanks", "thank", "thankyou", "thanku", "you", "u", "thx", "ty", "tq", "so", "much", "very", "a", "lot",
+    "ok", "okay", "okk", "k", "fine", "great", "cool", "nice", "super", "perfect", "awesome", "good", "noted",
+    "got", "it", "alright", "bye", "goodbye", "hmm", "sir", "madam", "mam", "ji", "bhai", "shukriya",
+    "dhanyavad", "dhanyawad", "dhanyavaad", "theek", "thik", "hai", "accha", "acha", "kuch", "nahi", "nandri",
+    "seri", "sari", "धन्यवाद", "शुक्रिया", "ठीक", "है", "जी", "अच्छा", "நன்றி", "சரி",
+})
+_ACK_SPLIT = re.compile(r"[\s,.!।;:]+")
+
+
+def _is_acknowledgement(text: str, parsed: Parsed) -> bool:
+    """A reply that asks for nothing: yes/no, a restatement of the booking, thanks, or emoji only."""
+    if parsed.intent in ("affirm", "deny") or parsed.intent in _BUSINESS_INTENTS:
+        return True  # a business intent here restates what was written (a change never reaches this)
+    if "?" in text:
+        return False  # "?" or "will he call first?" is a question, not a thank-you
+    words = [w for w in _ACK_SPLIT.split(text.lower()) if w]
+    # Emoji-only tokens ("🙏") have no letters or digits; anything with a digit may be a pincode or time.
+    return all(w in _ACK_WORDS or not any(c.isalnum() for c in w) for w in words)
+
+
+def _after_done(turn: _Turn, parsed: Parsed) -> None:
+    """A message after the resolution that asks for nothing new.
+
+    The chat can't be locked (on WhatsApp the customer can always type), so the
+    bot stops answering instead of repeating itself: one wrap-up line, then
+    silence for acknowledgements. An unclear message after that gets one hint
+    on how to change the booking or reach the team, so a real question is never
+    ignored, and never a reply loop. A real change or "talk to a person" is
+    handled before this point.
+    """
+    slots = turn.slots
+    if not slots.get("wrapped_up"):
+        slots["wrapped_up"] = True
+        if turn.outcome == "rto":
+            turn.say("all_set_rto", ops_contact=turn.ops_contact)
+        else:
+            turn.say("all_set", summary=turn.summary())
+        turn.event("WRAP_UP_SENT", {"intent": parsed.intent})
+        return
+    if _is_acknowledgement(turn.text, parsed) or slots.get("hinted_after_done"):
+        turn.event("REPLY_SKIPPED", {"reason": "after_resolution", "intent": parsed.intent})
+        return
+    slots["hinted_after_done"] = True
+    if turn.outcome == "rto":
+        turn.say("already_rto", ops_contact=turn.ops_contact)
+    else:
+        turn.say("after_done_hint", summary=turn.summary())
 
 
 def _is_actionable(parsed: Parsed) -> bool:

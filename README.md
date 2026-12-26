@@ -49,8 +49,8 @@ yours, and is limited to a few calls per hour.
 |---|---|
 | Outcome accuracy on the 300 public sample conversations ([data/sample_conversations.jsonl](data/sample_conversations.jsonl), 4 languages; the agent was developed against this set) | **100%** (300/300); reply language correct in 100% ([summary](eval/results/summary.md)). Reproduce with `python -m eval.run_eval` |
 | Same run with injected TMS failures (500s, lost write responses, 429s) | **100%**, with **0 double bookings**: 44 lost write responses, all 44 safely replayed ([summary](eval/results/summary_chaos.md)) |
-| Cost per rescued shipment (rules-first parsing, channel cost included) | **≈₹0.57** (varies slightly with the calendar), against the client's ₹10 ceiling ([docs/discovery.md](docs/discovery.md)) |
-| Automated tests | **1,448** passing, no network needed |
+| Cost per rescued shipment (rules-first parsing, channel cost included) | **≈₹0.54** (varies slightly with the calendar), against the client's ₹10 ceiling ([docs/discovery.md](docs/discovery.md)) |
+| Automated tests | **1,467** passing, no network needed |
 | Live end-to-end check against the real TMS sandbox | **6/6** scenarios pass, locally and on the deployment |
 | Outbound voice call (Twilio trial account) | Tested end to end on the deployment: menu, key press, re-attempt written to the TMS. On a trial account, demo calls ring one verified test phone, not the caller's own |
 
@@ -358,6 +358,11 @@ managed database.
   so the TMS timeline shows two `REATTEMPT_SCHEDULED` events. This is
   deliberate: the latest confirmed choice wins, and true duplicates never
   happen.
+- **Messages after a booking:** a WhatsApp chat can't be locked, so the bot
+  stops answering instead. The first "ok" or "thanks" gets one wrap-up line;
+  later acknowledgements get no reply, and an unclear message gets one hint on
+  how to change the booking or reach the team. A real change (new day or
+  address), "talk to a person" or "stop" is always handled.
 - **Shared phone numbers in the sandbox:** every simulated NDR has the same
   phone number. **Simulate NDR** gives each demo customer its own fake number,
   so one STOP doesn't silence the rest.
@@ -380,7 +385,7 @@ This project was built with AI assistance, and the app itself can optionally cal
 | Twilio voice | Solved the Twilio integration: set up the account, ran every live call, and pulled the Render logs (`403`, then `signature header present=False`) that pinpointed each failure, through to a working call | Turned each finding into a code fix (trial-safe call request, unsigned-callback check, clearer errors) |
 | Deployment | Deployed on Render, configured the environment and ran the live checks | Wrote the Dockerfile and Render blueprint, and diagnosed deploy issues from logs |
 
-Every change was verified before committing: the full test suite (1,448 tests), the 300-conversation eval
+Every change was verified before committing: the full test suite (1,467 tests), the 300-conversation eval
 (normal and chaos) and live checks against the real TMS sandbox.
 
 **At runtime**, the agent is rules-first. Claude (`claude-opus-5-5`) is an optional fallback parser for
