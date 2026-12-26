@@ -196,9 +196,10 @@ async def place_call(conversation: dict | str, ndr: dict | None = None, *,
         # Demo routing: sandbox numbers are fake, so never dial the NDR's phone.
         "To": settings.voice_demo_to_number,
         "From": settings.twilio_from_number,
-        # Twilio fetches the menu from us when the call connects (see menu_url).
+        # Twilio fetches the menu from us when the call connects (see menu_url), by POST (its default).
+        # Only To/From/Url: trial accounts reject any other parameter ("limited parameter access"),
+        # including Method, Twiml and StatusCallback.
         "Url": menu_url(conversation["id"]),
-        "Method": "POST",
     }
     url = f"{TWILIO_API_BASE}/Accounts/{quote(sid, safe='')}/Calls.json"
     try:

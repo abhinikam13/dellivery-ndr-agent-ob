@@ -260,6 +260,8 @@ def _twilio_message(result: dict[str, Any]) -> str:
     what = f"error {code}" if code else f"HTTP {status}"
     message = f"Twilio rejected the call ({what}{': ' + detail if detail else ''})"
     hint = _TWILIO_HINTS.get(code) if code else None
+    if hint is None and "trial" in (detail or "").lower():
+        hint = "a Twilio trial account accepts only To, From and Url on a call; upgrade the account for more"
     return f"{message}. Fix: {hint}" if hint else message
 
 

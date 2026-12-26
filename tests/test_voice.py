@@ -123,7 +123,9 @@ async def test_call_request_goes_to_twilio_with_demo_number_and_menu(voice_env):
     assert CUSTOMER_PHONE not in req.content.decode()
     # Twilio trial accounts reject inline TwiML, so the call names a URL Twilio fetches the menu from.
     assert "Twiml" not in form
-    assert form["Url"] == f"{BASE_URL}/api/voice/menu/{conv['id']}" and form["Method"] == "POST"
+    assert form["Url"] == f"{BASE_URL}/api/voice/menu/{conv['id']}"
+    # ...and sends nothing else: trial accounts reject every other parameter (even Method=POST).
+    assert set(form) == {"To", "From", "Url"}
 
     [event] = [e for e in db.list_timeline(conversation_id=conv["id"]) if e["type"] == "VOICE_CALL_PLACED"]
     assert event["detail"] == {"call_sid": "CA0123456789abcdef", "language": "hi",
