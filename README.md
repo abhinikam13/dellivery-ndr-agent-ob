@@ -47,8 +47,8 @@ yours, and is limited to a few calls per hour.
 
 | Result | Value |
 |---|---|
-| Outcome accuracy on the 300 public sample conversations ([data/sample_conversations.jsonl](data/sample_conversations.jsonl), 4 languages; the agent was developed against this set) | **100%** (300/300); reply language correct in 100%. Reproduce with `python -m eval.run_eval` |
-| Same run with injected TMS failures (500s, lost write responses, 429s) | **100%**, with **0 double bookings** |
+| Outcome accuracy on the 300 public sample conversations ([data/sample_conversations.jsonl](data/sample_conversations.jsonl), 4 languages; the agent was developed against this set) | **100%** (300/300); reply language correct in 100% ([summary](eval/results/summary.md)). Reproduce with `python -m eval.run_eval` |
+| Same run with injected TMS failures (500s, lost write responses, 429s) | **100%**, with **0 double bookings**: 44 lost write responses, all 44 safely replayed ([summary](eval/results/summary_chaos.md)) |
 | Cost per rescued shipment (rules-first parsing, channel cost included) | **≈₹0.57** (varies slightly with the calendar), against the client's ₹10 ceiling ([docs/discovery.md](docs/discovery.md)) |
 | Automated tests | **1,448** passing, no network needed |
 | Live end-to-end check against the real TMS sandbox | **6/6** scenarios pass, locally and on the deployment |

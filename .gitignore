@@ -5,7 +5,9 @@ __pycache__/
 data/*.db
 data/*.db-*
 .env
-eval/results/
+eval/results/*
+!eval/results/summary.md
+!eval/results/summary_chaos.md
 *.log
 
 # Personal learning / interview notes (kept local)
