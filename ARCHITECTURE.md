@@ -477,7 +477,7 @@ Voice callback (bonus, `app/api/voice.py`, mounted always, 404 unless `VOICE_ENA
 
 | Method & path | Purpose |
 |---|---|
-| `POST /api/voice/gather/{id}?attempt=n` | Twilio posts the caller's key press (`Digits`) or speech (`SpeechResult`). The `X-Twilio-Signature` must match `PUBLIC_BASE_URL` + path with `TWILIO_AUTH_TOKEN` (else 403). Under the conversation lock: 1/2 book the next valid day morning/evening, 9 confirms RTO, 3 hands to ops; anything else replays the menu once, then ops. Nothing is written for a suppressed customer, a superseded or a resolved conversation. Writes go through `writeback.perform`. |
+| `POST /api/voice/gather/{id}?attempt=n` | Twilio posts the caller's key press (`Digits`) or speech (`SpeechResult`). The `X-Twilio-Signature` must match `PUBLIC_BASE_URL` + path with `TWILIO_AUTH_TOKEN` (else 403); an unsigned callback (Twilio trial accounts do not sign) must name a `CallSid` this server placed for the conversation in the last 15 minutes. Under the conversation lock: 1/2 book the next valid day morning/evening, 9 confirms RTO, 3 hands to ops; anything else replays the menu once, then ops. Nothing is written for a suppressed customer, a superseded or a resolved conversation. Writes go through `writeback.perform`. |
 
 `app.voice.place_call(conversation)` rings `VOICE_DEMO_TO_NUMBER` (sandbox phones
 are fake) through Twilio's Calls API with the menu as inline TwiML, in the

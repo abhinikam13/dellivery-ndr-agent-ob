@@ -7,7 +7,7 @@ from __future__ import annotations
 
 import asyncio
 import base64
-from datetime import date
+from datetime import date, timedelta
 from pathlib import Path
 from types import SimpleNamespace
 from urllib.parse import parse_qs
@@ -612,3 +612,53 @@ def test_signature_candidates_cover_port_and_request_host(voice_env):
     urls = voice_api._signed_url_candidates(StarletteRequest(scope))
     assert urls == ["https://ndr.example.com/api/voice/menu/c1", "https://ndr.example.com:443/api/voice/menu/c1",
                     "https://real.onrender.com/api/voice/menu/c1", "https://real.onrender.com:443/api/voice/menu/c1"]
+
+
+# What a Twilio trial account actually sends: no X-Twilio-Signature and only these fields.
+_TRIAL_SID = "CA" + "b" * 32
+
+
+def _trial_form(call_sid: str = _TRIAL_SID, account_sid: str = "ACtest123", **extra: str) -> dict[str, str]:
+    return {"AccountSid": account_sid, "ApiVersion": "2010-04-01", "CallSid": call_sid,
+            "CallStatus": "in-progress", "Direction": "outbound-api", "From": "+15005550006",
+            "To": DEMO_TO, **extra}
+
+
+def _place_trial_call(voice_app, monkeypatch, cid: str, sid: str = _TRIAL_SID) -> None:
+    monkeypatch.setattr(voice, "twilio_transport", httpx.MockTransport(
+        lambda r: httpx.Response(201, json={"sid": sid, "status": "queued"})))
+    assert voice_app.post(f"/api/ops/conversations/{cid}/call", json={"agent": "fatima"}).json()["placed"] is True
+
+
+def test_unsigned_trial_callbacks_for_our_own_call_play_the_menu_and_book(voice_app, add_ndr, fake_tms, monkeypatch):
+    ndr = add_ndr()
+    cid = _eval_conversation(voice_app, ndr)
+    _place_trial_call(voice_app, monkeypatch, cid)
+
+    menu = voice_app.post(f"/api/voice/menu/{cid}", data=_trial_form())
+    assert menu.status_code == 200 and "<Gather" in menu.text and "<Say" in menu.text
+
+    pressed = voice_app.post(f"/api/voice/gather/{cid}?attempt=1", data=_trial_form(Digits="1"))
+    assert pressed.status_code == 200 and "<Say" in pressed.text
+    assert len(fake_tms.writes_for(ndr["awb"])) == 1
+    assert db.get_conversation(cid)["status"] == "resolved"
+
+
+def test_unsigned_callbacks_are_refused_unless_they_name_our_recent_call(voice_app, add_ndr, monkeypatch):
+    cid = _eval_conversation(voice_app, add_ndr())
+    other = _eval_conversation(voice_app, add_ndr())
+    _place_trial_call(voice_app, monkeypatch, cid)
+    menu = f"/api/voice/menu/{cid}"
+
+    assert voice_app.post(menu, data=_trial_form(call_sid="CA" + "c" * 32)).status_code == 403  # unknown call
+    assert voice_app.post(menu, data=_trial_form(account_sid="AC" + "9" * 32)).status_code == 403  # other account
+    assert voice_app.post(f"/api/voice/menu/{other}", data=_trial_form()).status_code == 403  # other conversation
+    assert voice_app.post(menu, data=_trial_form(call_sid="")).status_code == 403
+    # A signature that is present must be valid, even when the CallSid is right.
+    assert voice_app.post(menu, data=_trial_form(), headers={"X-Twilio-Signature": "bogus"}).status_code == 403
+    assert voice_app.post(menu, data=_trial_form()).status_code == 200
+
+    # The CallSid stops working once the call is long over.
+    later = db.now_utc() + timedelta(seconds=voice_api.CALL_SID_VALID_SECONDS + 60)
+    monkeypatch.setattr(db, "now_utc", lambda: later)
+    assert voice_app.post(menu, data=_trial_form()).status_code == 403

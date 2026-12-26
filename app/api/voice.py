@@ -14,8 +14,10 @@ retried callback can never double-book, and the callback holds the
 conversation's lock, so a key press racing a chat "yes" cannot write twice.
 Nothing is written for a customer on the suppression list (STOP on any
 shipment), for a conversation a newer one superseded, or one already resolved.
-Requests must carry a valid `X-Twilio-Signature`, computed over the exact
-public URL Twilio called: `PUBLIC_BASE_URL` must be that https origin.
+Signed requests must carry a valid `X-Twilio-Signature`, computed over the
+public URL Twilio called (`PUBLIC_BASE_URL` must be that https origin). Twilio
+trial accounts send callbacks unsigned; those are accepted only when their
+CallSid is a call this server placed, recently, for that conversation.
 """
 from __future__ import annotations
 
@@ -154,6 +156,11 @@ def _signed_url_candidates(request: Request) -> list[str]:
     return urls
 
 
+def _conv_of(request: Request) -> str:
+    """The conversation id in a callback path (/api/voice/<menu|gather>/<id>)."""
+    return request.url.path.rstrip("/").rsplit("/", 1)[-1]
+
+
 def _explain_mismatch(request: Request, params: list[tuple[str, str]], supplied: str, token: str) -> str:
     """Which part of the signed data differs, for the log (names only, never values or the token)."""
     suffix = request.url.path + (f"?{request.url.query}" if request.url.query else "")
@@ -173,32 +180,72 @@ def _explain_mismatch(request: Request, params: list[tuple[str, str]], supplied:
             sig = twilio_signature(probe[0], probe[1], token)
         if hmac.compare_digest(sig, supplied):
             hits.append(name)
-    return (f"signature header present={bool(supplied)}, content-type={request.headers.get('content-type')!r}, "
+    return (f"signature header present={bool(supplied)}, call placed here={_placed_this_call(_conv_of(request), params)}, "
+            f"content-type={request.headers.get('content-type')!r}, "
             f"fields={sorted(k for k, _ in params)}, forwarded-proto={request.headers.get('x-forwarded-proto')!r}, "
-            f"matches-if={hits or 'none (different auth token?)'}")
+            f"matches-if={hits or ('none (different auth token?)' if supplied else 'n/a (unsigned)')}")
 
 
-async def _verified_params(request: Request) -> list[tuple[str, str]]:
-    """The form fields of a Twilio callback, after checking it really comes from Twilio."""
+# How long after placing a call its CallSid still authenticates an unsigned callback (menu replays included).
+CALL_SID_VALID_SECONDS = 15 * 60
+
+
+def _placed_this_call(conversation_id: str, params: list[tuple[str, str]]) -> bool:
+    """True if the callback names a call this server placed, recently, for this conversation.
+
+    Twilio trial accounts send callbacks without `X-Twilio-Signature` (and with a
+    reduced set of fields). The CallSid then authenticates the request instead: it
+    is a 34-character random id that only Twilio and this server know (Twilio
+    returned it privately when the call was created), it must belong to this
+    conversation and this Twilio account, and it expires with the call.
+    """
+    form = dict(params)
+    call_sid, account_sid = form.get("CallSid", ""), form.get("AccountSid", "")
+    if not (call_sid.startswith("CA") and len(call_sid) == 34):
+        return False
+    if not (settings.twilio_account_sid and hmac.compare_digest(account_sid, settings.twilio_account_sid)):
+        return False
+    now = db.now_utc()
+    for event in db.list_timeline(conversation_id=conversation_id):
+        if event["type"] != "VOICE_CALL_PLACED":
+            continue
+        placed_at = db.parse_iso(event.get("created_at"))
+        known = str(event["detail"].get("call_sid") or "")
+        if (known and hmac.compare_digest(known, call_sid) and placed_at is not None
+                and 0 <= (now - placed_at).total_seconds() <= CALL_SID_VALID_SECONDS):
+            return True
+    return False
+
+
+async def _verified_params(request: Request, conversation_id: str) -> list[tuple[str, str]]:
+    """The form fields of a Twilio callback, after checking it really comes from Twilio.
+
+    A signed request must carry a valid `X-Twilio-Signature`. An unsigned one (Twilio
+    trial accounts do not sign) is accepted only for a call this server placed for
+    this conversation (see `_placed_this_call`).
+    """
     if not settings.voice_enabled:
         raise HTTPException(status_code=404, detail="voice is disabled")
     params = parse_qsl((await request.body()).decode(), keep_blank_values=True)
     supplied = request.headers.get("X-Twilio-Signature", "")
     token = settings.twilio_auth_token
-    if not token or not supplied or not any(
-            hmac.compare_digest(twilio_signature(url, params, token), supplied)
-            for url in _signed_url_candidates(request)):
-        if token:
-            logger.warning("rejected voice callback %s: %s", request.url.path, _explain_mismatch(
-                request, params, supplied, token))
+    if not token:
         raise HTTPException(status_code=403, detail="invalid Twilio signature")
-    return params
+    if supplied:
+        if any(hmac.compare_digest(twilio_signature(url, params, token), supplied)
+               for url in _signed_url_candidates(request)):
+            return params
+    elif _placed_this_call(conversation_id, params):
+        return params
+    logger.warning("rejected voice callback %s: %s", request.url.path, _explain_mismatch(
+        request, params, supplied, token))
+    raise HTTPException(status_code=403, detail="invalid Twilio signature")
 
 
 @router.post("/api/voice/menu/{conversation_id}")
 async def menu(conversation_id: str, request: Request) -> Response:
     """The menu TwiML Twilio fetches when the call connects (the call names this URL)."""
-    await _verified_params(request)
+    await _verified_params(request, conversation_id)
     conv = db.get_conversation(conversation_id)
     if conv is None:
         raise HTTPException(status_code=404, detail="conversation not found")
@@ -217,7 +264,7 @@ async def menu(conversation_id: str, request: Request) -> Response:
 @router.post("/api/voice/gather/{conversation_id}")
 async def gather(conversation_id: str, request: Request, attempt: int = 1) -> Response:
     """Act on the caller's menu choice and answer with TwiML."""
-    params = await _verified_params(request)
+    params = await _verified_params(request, conversation_id)
     if db.get_conversation(conversation_id) is None:
         raise HTTPException(status_code=404, detail="conversation not found")
     async with engine.conversation_lock(conversation_id):  # one writer per conversation: chat or call

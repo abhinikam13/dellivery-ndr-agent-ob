@@ -222,7 +222,9 @@ Setup with a Twilio trial account:
 4. `PUBLIC_BASE_URL` must be public and exact. When the call connects, Twilio
    fetches the menu from `{PUBLIC_BASE_URL}/api/voice/menu/{conversation_id}`
    and posts the key press to `{PUBLIC_BASE_URL}/api/voice/gather/{conversation_id}`.
-   Both are rejected (403) unless their `X-Twilio-Signature` matches that URL.
+   Both are rejected (403) unless their `X-Twilio-Signature` matches that URL. Twilio trial
+   accounts send these callbacks unsigned; an unsigned one is accepted only when its `CallSid`
+   is a call this server placed, in the last 15 minutes, for that conversation and account.
    The menu is served by URL rather than sent inline because Twilio trial
    accounts reject inline TwiML. Without a public https URL the app refuses to
    dial and says why. Locally, use a tunnel (for example `ngrok http 8000`) and
