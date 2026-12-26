@@ -6,6 +6,7 @@ code changes. See `.env.example` for documentation of each variable.
 from __future__ import annotations
 
 import os
+import re
 from dataclasses import dataclass, field
 from pathlib import Path
 
@@ -27,6 +28,26 @@ def _int(name: str, default: int) -> int:
 def _float(name: str, default: float) -> float:
     raw = os.getenv(name)
     return float(raw) if raw not in (None, "") else default
+
+
+def _str(name: str, default: str = "") -> str:
+    """A text setting without the stray spaces, newlines or quotes a dashboard paste can leave."""
+    raw = os.getenv(name)
+    if raw is None:
+        return default
+    return raw.strip().strip("'\"").strip()
+
+
+def _phone(name: str) -> str:
+    """A phone number in E.164 form: "+91 98765-43210" -> "+919876543210", "0091..." -> "+91..."."""
+    number = re.sub(r"[\s\-().]", "", _str(name))
+    return "+" + number[2:] if number.startswith("00") else number
+
+
+def _base_url(name: str, default: str) -> str:
+    """This service's public origin: no trailing slash, and no "/console" pasted from the address bar."""
+    url = _str(name, default).rstrip("/")
+    return url[: -len("/console")].rstrip("/") if url.lower().endswith("/console") else url
 
 
 @dataclass
@@ -57,7 +78,7 @@ class Settings:
     # Shared secret the TMS webhook must present (header X-Webhook-Secret or ?secret=). Empty = not checked;
     # the NDR is re-read from the TMS either way, so a forged body can never start a conversation.
     webhook_secret: str = field(default_factory=lambda: os.getenv("WEBHOOK_SECRET", ""))
-    public_base_url: str = field(default_factory=lambda: os.getenv("PUBLIC_BASE_URL", "http://localhost:8000").rstrip("/"))
+    public_base_url: str = field(default_factory=lambda: _base_url("PUBLIC_BASE_URL", "http://localhost:8000"))
 
     # --- Conversation policy ---------------------------------------------------
     reminder_after_seconds: int = field(default_factory=lambda: _int("REMINDER_AFTER_SECONDS", 30 * 60))
@@ -86,11 +107,11 @@ class Settings:
     log_level: str = field(default_factory=lambda: os.getenv("LOG_LEVEL", "INFO"))
 
     # --- Voice (bonus) -------------------------------------------------------
-    twilio_account_sid: str = field(default_factory=lambda: os.getenv("TWILIO_ACCOUNT_SID", ""))
-    twilio_auth_token: str = field(default_factory=lambda: os.getenv("TWILIO_AUTH_TOKEN", ""))
-    twilio_from_number: str = field(default_factory=lambda: os.getenv("TWILIO_FROM_NUMBER", ""))
+    twilio_account_sid: str = field(default_factory=lambda: _str("TWILIO_ACCOUNT_SID"))
+    twilio_auth_token: str = field(default_factory=lambda: _str("TWILIO_AUTH_TOKEN"))
+    twilio_from_number: str = field(default_factory=lambda: _phone("TWILIO_FROM_NUMBER"))
     # Sandbox phones are fake; every call is routed to this verified number in demos.
-    voice_demo_to_number: str = field(default_factory=lambda: os.getenv("VOICE_DEMO_TO_NUMBER", ""))
+    voice_demo_to_number: str = field(default_factory=lambda: _phone("VOICE_DEMO_TO_NUMBER"))
     voice_enabled: bool = field(default_factory=lambda: _bool("VOICE_ENABLED", False))
 
     @property

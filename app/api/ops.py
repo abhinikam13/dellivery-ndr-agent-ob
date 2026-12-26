@@ -231,7 +231,36 @@ async def call_customer(conversation_id: str, body: AgentBody) -> dict[str, Any]
         raise HTTPException(status_code=409, detail="the customer opted out: no calls or messages")
     if reason in ("disabled", "not_configured", "no_public_url"):
         raise HTTPException(status_code=503, detail=_VOICE_REASONS[reason])
+    if reason.startswith("twilio_http_"):
+        return {**result, "message": _twilio_message(result)}
     return {**result, "message": _VOICE_REASONS.get(reason, f"the call was not placed ({reason})")}
+
+
+# What to fix for the Twilio errors a demo setup usually hits (https://www.twilio.com/docs/api/errors).
+_TWILIO_HINTS = {
+    20003: "check TWILIO_ACCOUNT_SID and TWILIO_AUTH_TOKEN (the current token, from the Twilio console)",
+    21205: "the menu URL is invalid: set PUBLIC_BASE_URL to this service's https address, nothing else",
+    21210: "TWILIO_FROM_NUMBER is not a verified caller ID or a Twilio number on this account",
+    21211: "VOICE_DEMO_TO_NUMBER is not a valid phone number: use E.164, e.g. +919876543210",
+    21212: "TWILIO_FROM_NUMBER is not valid: use your Twilio number in E.164, e.g. +17375550123",
+    21213: "TWILIO_FROM_NUMBER is required",
+    21214: "VOICE_DEMO_TO_NUMBER cannot be reached",
+    21215: "calls to this country are blocked: enable India in Twilio Console > Voice > Settings > Geo permissions",
+    21216: "VOICE_DEMO_TO_NUMBER is blacklisted or not reachable",
+    21219: "trial accounts call only verified numbers: VOICE_DEMO_TO_NUMBER must match a Verified Caller ID exactly",
+    21401: "VOICE_DEMO_TO_NUMBER is not a valid phone number: use E.164, e.g. +919876543210",
+    21606: "TWILIO_FROM_NUMBER cannot make calls (not a voice-capable number on this account)",
+}
+
+
+def _twilio_message(result: dict[str, Any]) -> str:
+    """'Twilio rejected the call (error 21219: ...). Fix: ...' for the console toast."""
+    status = result.get("reason", "").removeprefix("twilio_http_")
+    code, detail = result.get("twilio_code"), result.get("twilio_message")
+    what = f"error {code}" if code else f"HTTP {status}"
+    message = f"Twilio rejected the call ({what}{': ' + detail if detail else ''})"
+    hint = _TWILIO_HINTS.get(code) if code else None
+    return f"{message}. Fix: {hint}" if hint else message
 
 
 @router.get("/conversations/{conversation_id}/pincodes/{pincode}")

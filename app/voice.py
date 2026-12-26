@@ -24,6 +24,7 @@ Devanagari far better than Roman Hindi.
 from __future__ import annotations
 
 import logging
+import re
 from datetime import date, timedelta
 from urllib.parse import quote
 from xml.sax.saxutils import escape, quoteattr
@@ -141,6 +142,23 @@ def _preferred_language(ndr: dict) -> str | None:
     return ndr.get("preferred_language") or (ndr.get("customer") or {}).get("preferred_language")
 
 
+_PHONE_DIGITS = re.compile(r"\+?\d[\d\s-]{6,}\d")
+
+
+def _twilio_error(resp: httpx.Response) -> tuple[int | None, str]:
+    """Twilio's error code and message from a rejected API call, with phone numbers masked."""
+    try:
+        body = resp.json()
+    except ValueError:
+        return None, ""
+    if not isinstance(body, dict):
+        return None, ""
+    code = body.get("code")
+    message = str(body.get("message") or "")[:300]
+    masked = _PHONE_DIGITS.sub(lambda m: "…" + re.sub(r"\D", "", m.group(0))[-4:], message)
+    return (code if isinstance(code, int) else None), masked
+
+
 async def place_call(conversation: dict | str, ndr: dict | None = None, *,
                      transport: httpx.AsyncBaseTransport | None = None) -> dict:
     """Ring the customer with the voice menu for `conversation`.
@@ -191,9 +209,11 @@ async def place_call(conversation: dict | str, ndr: dict | None = None, *,
         logger.warning("voice call for conversation %s failed: %s", conversation["id"], type(exc).__name__)
         return {"placed": False, "reason": "network_error"}
     if resp.status_code >= 300:
-        logger.warning("voice call for conversation %s rejected by Twilio: HTTP %s",
-                       conversation["id"], resp.status_code)
-        return {"placed": False, "reason": f"twilio_http_{resp.status_code}"}
+        code, detail = _twilio_error(resp)
+        logger.warning("voice call for conversation %s rejected by Twilio: HTTP %s, error %s: %s",
+                       conversation["id"], resp.status_code, code, detail)
+        return {"placed": False, "reason": f"twilio_http_{resp.status_code}",
+                "twilio_code": code, "twilio_message": detail}
 
     call_sid = resp.json().get("sid")
     db.add_timeline(

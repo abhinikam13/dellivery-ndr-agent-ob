@@ -188,7 +188,7 @@ async def test_twilio_errors_are_reported_not_raised(voice_env):
     conv = make_conversation()
     ndr = db.get_ndr(conv["ndr_id"])
     assert await voice.place_call(conv, ndr, transport=FakeTwilio(status=401).transport) == {
-        "placed": False, "reason": "twilio_http_401"}
+        "placed": False, "reason": "twilio_http_401", "twilio_code": 20003, "twilio_message": "Authenticate"}
 
     def boom(request: httpx.Request) -> httpx.Response:
         raise httpx.ConnectError("down", request=request)
@@ -511,3 +511,59 @@ async def test_gather_and_chat_confirmation_cannot_both_write(fake_tms, add_ndr,
     await engine.handle_customer_message(cid, "thursday evening")
     await asyncio.gather(engine.handle_customer_message(cid, "yes"), post_gather(cid, {"Digits": "1"}))
     assert fake_tms.count_events(ndr["awb"], "REATTEMPT_SCHEDULED") == 1
+
+
+async def test_twilio_rejection_keeps_code_and_masks_phone_numbers(voice_env):
+    conv = make_conversation()
+
+    def unverified(request: httpx.Request) -> httpx.Response:
+        return httpx.Response(400, json={
+            "code": 21219, "status": 400,
+            "message": "The number +91 98765 43210 is unverified. Trial accounts may only make calls to verified numbers."})
+
+    result = await voice.place_call(conv, db.get_ndr(conv["ndr_id"]), transport=httpx.MockTransport(unverified))
+    assert result["placed"] is False and result["reason"] == "twilio_http_400"
+    assert result["twilio_code"] == 21219
+    assert "98765" not in result["twilio_message"] and "…3210 is unverified" in result["twilio_message"]
+
+    def not_json(request: httpx.Request) -> httpx.Response:
+        return httpx.Response(502, text="<html>bad gateway</html>")
+
+    assert await voice.place_call(conv, db.get_ndr(conv["ndr_id"]), transport=httpx.MockTransport(not_json)) == {
+        "placed": False, "reason": "twilio_http_502", "twilio_code": None, "twilio_message": ""}
+
+
+def test_voice_settings_survive_dashboard_paste_mistakes(monkeypatch):
+    from app.config import Settings
+
+    monkeypatch.setenv("PUBLIC_BASE_URL", "  https://demo.onrender.com/console/ \n")
+    monkeypatch.setenv("TWILIO_FROM_NUMBER", " +1 (737) 555-0123 ")
+    monkeypatch.setenv("VOICE_DEMO_TO_NUMBER", "0091 98765-43210")
+    monkeypatch.setenv("TWILIO_ACCOUNT_SID", ' "AC123" ')
+    monkeypatch.setenv("TWILIO_AUTH_TOKEN", "tok \n")
+    s = Settings()
+    assert s.public_base_url == "https://demo.onrender.com"
+    assert s.twilio_from_number == "+17375550123"
+    assert s.voice_demo_to_number == "+919876543210"
+    assert (s.twilio_account_sid, s.twilio_auth_token) == ("AC123", "tok")
+
+    monkeypatch.setenv("PUBLIC_BASE_URL", "https://demo.onrender.com/")
+    assert Settings().public_base_url == "https://demo.onrender.com"
+
+
+def test_ops_call_endpoint_explains_a_twilio_rejection(voice_app, add_ndr, monkeypatch):
+    cid = _eval_conversation(voice_app, add_ndr())
+
+    def unverified(request: httpx.Request) -> httpx.Response:
+        return httpx.Response(400, json={"code": 21219, "message": "The number +919876543210 is unverified."})
+
+    monkeypatch.setattr(voice, "twilio_transport", httpx.MockTransport(unverified))
+    resp = voice_app.post(f"/api/ops/conversations/{cid}/call", json={"agent": "fatima"})
+    body = resp.json()
+    assert resp.status_code == 200 and body["placed"] is False and body["twilio_code"] == 21219
+    assert body["message"].startswith("Twilio rejected the call (error 21219: The number …3210 is unverified.)")
+    assert "Verified Caller ID" in body["message"] and "9876543210" not in body["message"]
+
+    monkeypatch.setattr(voice, "twilio_transport", httpx.MockTransport(lambda r: httpx.Response(500, text="oops")))
+    body = voice_app.post(f"/api/ops/conversations/{cid}/call", json={"agent": "fatima"}).json()
+    assert body["message"] == "Twilio rejected the call (HTTP 500)"
