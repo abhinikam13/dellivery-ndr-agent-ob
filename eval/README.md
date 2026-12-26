@@ -26,7 +26,7 @@ The exit code is `1` if outcome accuracy is below `--min-accuracy` (default 0.9)
 
 ## What one conversation goes through
 
-1. **Build an NDR** from the gold row. The harness takes the reason code and brand from the row and maps `language` to `preferred_language` (`hi`/`ta`, otherwise null). The address, customer name, items and COD amount come from a dataset NDR in the same city. Each conversation gets a unique AWB (`DLVEVAL000001`…) and a unique phone, because an opt-out suppresses a phone everywhere.
+1. **Build an NDR** from the gold row. The harness takes the reason code and brand from the row and maps `language` to `preferred_language` (`hi`/`ta`, otherwise null). The address, customer name, items and COD amount come from a dataset NDR in the same city. Each conversation gets a unique AWB (`DLVEVAL000001`…) and a unique phone, because an opt-out suppresses that phone for every conversation within a tenant.
 2. **Seed it** into one shared `FakeTMS`. All `app.tms.client` clients are routed there with `set_transport`. The harness uses a temporary SQLite DB, millisecond backoff and an effectively unlimited client rate limit.
 3. **Drive the real engine.** It calls `start_conversation(ndr, key, channel="eval")`, then `handle_customer_message` for each customer turn.
    - **Silent customers:** the harness calls `engine.force_no_reply` twice (a far-future `scheduler_tick` if the engine has no such hook).

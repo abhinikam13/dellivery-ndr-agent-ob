@@ -34,7 +34,8 @@ with a voice menu.
 
 In the console, click **Simulate NDR** to create a failed delivery and open the
 customer's chat, then reply as the customer. The data is sandbox data with fake
-customers. **Call customer** rings the project's own verified test phone, not
+customers. This is a demo-only credential for a sandbox console, not a secret: it
+gives no access to the TMS key or the Twilio account, and it will be changed after judging. **Call customer** rings the project's own verified test phone, not
 yours, and is limited to a few calls per hour.
 - **Try it without the token:** get a free TMS sandbox key (no sign-up) and
   talk to the live agent in three `curl` commands. See
@@ -110,7 +111,7 @@ customer: "Haan sahi hai"          ─▶ POST /reattempt  (Idempotency-Key deri
 agent:    "Ho gaya! Delivery Budhwar 23 Dec shaam ko hogi."  ─▶ timeline + console KPIs
 ```
 
-**Key design choices.** Each one is detailed in [ARCHITECTURE.md](ARCHITECTURE.md).
+**Key design choices.** Each one is detailed in [docs/decisions.md](docs/decisions.md) and [ARCHITECTURE.md](ARCHITECTURE.md).
 
 - **Rules decide, the LLM only parses.** Every customer-facing sentence is a
   reviewed template in four languages. A model never writes replies, so it
@@ -408,5 +409,6 @@ docs/discovery.md    M1 discovery note
 data/                pilot pack: NDR events, sample conversations, client brief, kickoff transcript
 ```
 
-See [ARCHITECTURE.md](ARCHITECTURE.md) for the full design: the conversation
+See [docs/decisions.md](docs/decisions.md) for the 16 key design decisions (problem, options, choice and
+cost of each), and [ARCHITECTURE.md](ARCHITECTURE.md) for the full design: the conversation
 state machine, TMS integration, module contracts and metrics.
