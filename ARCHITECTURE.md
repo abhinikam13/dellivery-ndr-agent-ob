@@ -108,7 +108,28 @@ Whatever the opening, the customer can steer to any outcome. Someone with an
 ```
 
 `slots` (JSON) carries the pending intent and the fields collected so far:
-`{"intent": "reattempt"|"address_update"|"prepaid"|"rto", "date": "YYYY-MM-DD", "slot": "morning", "line1": ..., "landmark": ..., "pincode": ..., "rejected_pincodes": [...], "redirects": n, "unknown_count": n}`.
+`{"intent": "reattempt"|"address_update"|"prepaid"|"rto", "date": "YYYY-MM-DD", "slot": "morning", "line1": ..., "landmark": ..., "pincode": ..., "city": ..., "pending_reattempt": {"date": ..., "slot": ...}, "rejected_pincodes": [...], "redirects": n, "unknown_count": n}`.
+
+**A day and an address together** ("kal sham, 7th cross rd hoodi, blr ye address pe"). The address goes first,
+the day is kept in `slots.pending_reattempt` (also when it comes later, while the address is collected or read
+back, or when an unconfirmed re-attempt read-back is interrupted by an address change). The first reply says the
+time was noted (`reattempt_noted`). Right after the address write succeeds, the same turn reads the day back
+on its own (`confirm_reattempt_next`, or `confirm_reattempt_sunday` proposing the next bookable day when it was
+a Sunday; a day outside the window asks for another day); it is written only after its own yes. A failed or
+rejected address write never moves on to the day, and a day already booked is not read back again. "Naya
+address nahi chahiye" / "I don't want to change the address" drops an unwritten address change and books the
+noted day instead; it is never a return request.
+
+**Address pieces.** line1 must carry a house/flat/door number: an ordinal or a street, sector, lane or floor
+number ("7th cross", "Sector 15", "Lane 3") is not one, and a street alone gets `ask_house_number*` (with the
+landmark and/or pincode if those are missing too). While collecting, pieces add up, house number first and
+without repeating a part ("7th cross rd hoodi" + "house no 42" → "house no 42, 7th cross rd hoodi"). Once a
+whole address was collected, a new line corrects it: a full line with its own number replaces it ("no, it is
+Flat 9, Lake View Apartments"), a bare number replaces only the number, and a street keeps the number. The city
+travels in its own field: city names and shorthand (`blr`, `bombay`, `dilli`, `hyd`, `madras`, `ggn`, `cal` …)
+are taken out of line1 (also when named before the address: "mumbai ka address: flat 12, ..."), and a city other
+than the NDR's is read back ("City: Mumbai") and written. The request itself is not a piece ("address badal do,
+flat 701" gives "flat 701"), and initials stay in the street name ("J.P. Nagar").
 
 ### 4.3 Language
 
@@ -118,7 +139,12 @@ last customer message**:
 
 * Devanagari script → `hi` (replies in Devanagari)
 * Tamil script → `ta` (replies in Tamil script)
-* Latin script with a Hindi lexicon hit (`haan`, `nahi`, `kal`, `parso`, `bhaiya`, `galat`, `chahiye`, …) → `hinglish` (replies in Roman Hindi)
+* Latin script with a Hindi lexicon hit (`haan`, `nahi`, `kal`, `parso`, `bhaiya`, `galat`, `chahiye`, …,
+  and chat spellings such as `krdo`, `kro`, `nhi`, `chaiye`, `gya`) → `hinglish` (replies in Roman Hindi).
+  Ambiguous words (`do`, `hai`, `naya`, `h` …) count only when they outnumber English function words; in a
+  Hindi or Hinglish conversation a tie stays `hinglish`
+* a short Latin message with no cue (`ok`, `yes`) or an address on its own keeps the conversation's language
+  (block letters, "9th main" and a landmark's name such as "near Art of Living" do not count as English)
 * anything else → `en`
 
 Mixed-script messages (for example a Tamil sentence containing a Roman address)
@@ -261,6 +287,8 @@ class Parsed:
     confidence: float = 1.0
     source: str = "rules"           # rules | llm
     affirmed: bool = False          # a correction-looking message that also said "yes"
+    city: str | None = None         # canonical city named with the address ("blr" -> "Bengaluru")
+    keep_address: bool = False      # "don't change the address" / "naya address nahi chahiye"
 
 @dataclass
 class ParseContext:
@@ -283,8 +311,21 @@ if every field equals what was read back, otherwise it reads back the new values
 At an RTO or prepaid read-back, repeating the request ("I'm sure. I did not
 order it") is a yes; "haan bhej do" ("yes, send it") never confirms a return.
 
+An address change asked for without an address ("change my address", "I moved", "address change krdo",
+"पता बदलना है", "முகவரி மாற்ற வேண்டும்") is `address_update` with no fields, whatever the reason code; the
+engine then asks for the address. "Same address" / "address sahi hai" / "address galat nahi hai" are not
+changes, and news that it happened ("address update ho gaya, thanks") is not a new request. An explicit
+change or a new address beats a date in the same message; "wrong address, come tomorrow" books the day.
+At the address read-back such a request is not a yes: the bot asks what to change, keeping what it has.
+After an address was written, it starts a fresh address (nothing is written before the new read-back's yes).
+"Send it to my office address instead" is a change; "Don't change the date, change the address" is a change
+(a "don't change" covers only the words it governs). Words that point at the address ("ye address pe", "is
+pate par", "to this address", "deliver here", "इस पते पर", "இந்த முகவரிக்கு") and day words typed into the
+street without a comma are not part of line1. `has_house_number`, `house_number_span`, `is_unit_only` and
+`canonical_city` are exported for the engine.
+
 Dates: relative days (aaj/kal/parso, tomorrow and its typos, நாளை, Tanglish
-"naalai"), weekdays and absolute dates ("24th", "24 Dec", "23/12", "24 तारीख",
+"naalai"), weekdays (also Tanglish: thingal, sevvai, budhan, viyazhan, velli, sani, nyayiru) and absolute dates ("24th", "24 Dec", "23/12", "24 तारीख",
 "டிசம்பர் 24", "Christmas") are all read; the customer's last non-negated
 mention wins ("I'm busy tomorrow, come on Thursday" is Thursday). Greetings
 ("Good morning") never set a slot, and an hour range ("the 9am-12pm one") takes

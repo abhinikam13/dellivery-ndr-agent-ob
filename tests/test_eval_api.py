@@ -171,7 +171,7 @@ def test_address_update_english(api, add_ndr, fake_tms) -> None:
     assert address["line1"] == "Flat 302, Shanti Apartments, Sector 21"
     assert address["landmark"] == "SBI ATM"
     assert address["pincode"] == "560038"
-    assert address["city"] == "Pune"  # kept from the NDR
+    assert address["city"] == "Bengaluru"  # the new pincode (560xxx) is in Bengaluru, not the NDR's Pune
     assert db.get_conversation(cid)["outcome"] == "address_update"
 
 

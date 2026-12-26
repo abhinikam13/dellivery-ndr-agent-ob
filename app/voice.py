@@ -72,6 +72,32 @@ def gather_url(conversation_id: str, attempt: int) -> str:
     return f"{settings.public_base_url}/api/voice/gather/{quote(conversation_id, safe='')}?attempt={attempt}"
 
 
+def menu_url(conversation_id: str) -> str:
+    """Absolute URL Twilio fetches the call's menu TwiML from when the call connects.
+
+    The call request names this URL instead of sending the TwiML inline: Twilio
+    trial accounts reject inline `Twiml` ("limited parameter access") but accept `Url`.
+    """
+    return f"{settings.public_base_url}/api/voice/menu/{quote(conversation_id, safe='')}"
+
+
+def public_url_ok() -> bool:
+    """Twilio can only reach a public https origin (not localhost) for the menu and callbacks."""
+    base = settings.public_base_url.lower()
+    return base.startswith("https://") and not any(h in base for h in ("://localhost", "://127.", "://0.0.0.0"))
+
+
+def configured() -> bool:
+    """Every setting a real call needs is present."""
+    return bool(settings.voice_enabled and settings.twilio_account_sid and settings.twilio_auth_token
+                and settings.twilio_from_number and settings.voice_demo_to_number and public_url_ok())
+
+
+def call_language(conversation: dict, ndr: dict | None) -> str:
+    """The spoken language for this conversation's call (conversation language, else NDR preference)."""
+    return voice_language(conversation.get("language") or _preferred_language(ndr or {}))
+
+
 def say(text: str, lang: str) -> str:
     """A <Say> verb in the caller's language."""
     code, voice = _VOICES[voice_language(lang)]
@@ -138,6 +164,8 @@ async def place_call(conversation: dict | str, ndr: dict | None = None, *,
     sid, token = settings.twilio_account_sid, settings.twilio_auth_token
     if not (sid and token and settings.twilio_from_number and settings.voice_demo_to_number):
         return {"placed": False, "reason": "not_configured"}
+    if not public_url_ok():
+        return {"placed": False, "reason": "no_public_url"}
     if (conversation.get("status") == "opted_out"
             or db.is_opted_out(_customer_phone(ndr), conversation.get("tenant") or "")):
         return {"placed": False, "reason": "opted_out"}
@@ -145,13 +173,14 @@ async def place_call(conversation: dict | str, ndr: dict | None = None, *,
     if day is None:
         return {"placed": False, "reason": "no_valid_date"}
 
-    lang = voice_language(conversation.get("language") or _preferred_language(ndr))
-    brand = conversation.get("brand") or ndr.get("brand")
+    lang = call_language(conversation, ndr)
     form = {
         # Demo routing: sandbox numbers are fake, so never dial the NDR's phone.
         "To": settings.voice_demo_to_number,
         "From": settings.twilio_from_number,
-        "Twiml": menu_twiml(conversation["id"], lang, brand, day),
+        # Twilio fetches the menu from us when the call connects (see menu_url).
+        "Url": menu_url(conversation["id"]),
+        "Method": "POST",
     }
     url = f"{TWILIO_API_BASE}/Accounts/{quote(sid, safe='')}/Calls.json"
     try:

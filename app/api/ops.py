@@ -229,7 +229,7 @@ async def call_customer(conversation_id: str, body: AgentBody) -> dict[str, Any]
     reason = result.get("reason") or "unknown"
     if reason == "opted_out":
         raise HTTPException(status_code=409, detail="the customer opted out: no calls or messages")
-    if reason in ("disabled", "not_configured"):
+    if reason in ("disabled", "not_configured", "no_public_url"):
         raise HTTPException(status_code=503, detail=_VOICE_REASONS[reason])
     return {**result, "message": _VOICE_REASONS.get(reason, f"the call was not placed ({reason})")}
 
@@ -264,6 +264,8 @@ _VOICE_REASONS = {
     "disabled": "voice calls are disabled (set VOICE_ENABLED=true)",
     "not_configured": "voice is not configured: set TWILIO_ACCOUNT_SID, TWILIO_AUTH_TOKEN, "
                       "TWILIO_FROM_NUMBER and VOICE_DEMO_TO_NUMBER",
+    "no_public_url": "voice needs PUBLIC_BASE_URL set to this service's public https address "
+                     "(Twilio fetches the call menu and posts key presses there; localhost is unreachable)",
     "no_valid_date": "no bookable delivery day to offer on the call",
     "network_error": "Twilio could not be reached; try again",
     "unknown_conversation": "conversation not found",
@@ -277,8 +279,7 @@ _VOICE_REASONS = {
 @router.get("/config")
 def config() -> dict[str, Any]:
     """Feature flags the console needs (no secrets)."""
-    voice_ready = bool(settings.voice_enabled and settings.twilio_account_sid and settings.twilio_auth_token
-                       and settings.twilio_from_number and settings.voice_demo_to_number)
+    voice_ready = _module("app.voice").configured()  # credentials, numbers and a public https URL
     return {"voice_enabled": voice_ready, "eval_hooks_enabled": bool(settings.eval_hooks_enabled),
             "llm_enabled": bool(settings.llm_enabled)}
 

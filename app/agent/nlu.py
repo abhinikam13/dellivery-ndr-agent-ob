@@ -43,6 +43,8 @@ class Parsed:
     source: str = "rules"           # rules | llm
     affirmed: bool = False          # a correction-looking message that also said "yes" ("Haan, kal subah theek hai");
                                     # the engine executes it when its fields match what was read back
+    city: str | None = None         # a city named with the address ("blr", "Bombay"), canonical ("Bengaluru")
+    keep_address: bool = False      # "don't change the address" / "naya address nahi chahiye": keep it, carry on
 
     def has_fields(self) -> bool:
         """True if any structured field was extracted."""
@@ -148,13 +150,14 @@ _OPT_MSG = _nfc_set(
 # Calls/contact are only an opt-out next to a stop verb ("stop calling me"); "don't call me" is not a STOP.
 _OPT_CONTACT = _nfc_set("call calls calling contact contacting कॉल கால்")
 _OPT_NEG = _nfc_set(
-    "dont not no never mat nahi nahin nhi chahiye chaiye मत नहीं नही चाहिए வேண்டாம் வேணாம் வேண்டா "
+    "dont not no never mat mt nahi nahin nhi chahiye chaiye मत नहीं नही चाहिए வேண்டாம் வேணாம் வேண்டா "
     "அனுப்பாதீர்கள் அனுப்பாதீங்க அனுப்பாதே அனுப்பவேண்டாம் venda vendam vendaam venam anupathinga "
     "anuppatheenga anupadheenga anuppadhinga"
 )
 _OPT_FILLER = _nfc_set(
     "me mujhe muje mujhko hume humein hamein please pls plz bhai bhaiya sir madam maam ji now yaar yar ye yeh "
     "these this all any more again anymore aur koi ab karo kar kardo do karna karein kijiye karde bhejo "
+    "kro kr krdo krna krdena krdijiye kriye kariye "
     "bhejna bhejiye send sending sent from your list my number the to i want wanna it ok okay right away "
     "immediately us with of more further spamming kindly just off mailing contacts you "
     "मुझे मुझको हमें प्लीज़ प्लीज कृपया जी और कोई ये यह अब करो कर दो करें कीजिए करना भेजो भेजना भेजें भेजिए "
@@ -199,7 +202,7 @@ def is_opt_out(text: str) -> bool:
     if any(is_stop(w) for w in words):
         return True
     if any(w in _OPT_WEAK_STOP for w in words):
-        return has_msg or any(w in ("list", "number", "karo", "kardo", "करो", "kar", "कर") for w in words)
+        return has_msg or any(w in ("list", "number", "karo", "kardo", "kro", "krdo", "करो", "kar", "kr", "कर") for w in words)
     if any(w in ("contact", "contacting") for w in words) and any(w in _OPT_NEG for w in words):
         return True  # "don't contact me again" (unlike "don't call me", which is a note for the courier)
     return has_msg and any(w in _OPT_NEG for w in words)
@@ -375,6 +378,154 @@ _ALREADY_PAID = _c(
     TL + r"கட்டிட்டேன்", TL + r"பே\s+பண்ணிட்டேன்", r"\bpay\s+pannitt?en\b",
 )
 
+# An address change asked for before any address is given ("address change krdo", "I moved", "पता बदलना है",
+# "முகவரி மாற்ற வேண்டும்"). The engine answers by asking for the new address. Four kinds, strongest first:
+#   change  the address is to be changed ("update the address", "address change krdo", "पता बदल दो")
+#   new     a new or different address ("deliver to a different address", "naya address", "नया पता")
+#   move    the customer moved house ("I moved", "ghar shift kiya", "வீடு மாறிட்டோம்")
+#   wrong   the address on file is wrong ("address galat h", "पता गलत है", "முகவரி தவறு")
+# A change or a new address beats a date in the same message (the courier needs the new address first). With
+# a move or a wrong address the date wins: "wrong address, come tomorrow" may blame the courier, and "I shifted
+# it to tomorrow" is about the day. `_ADDRESS_KEEP` ("don't change the address", "same address", "address galat
+# nahi hai") cancels all four; see `_address_request` for questions and "address update ho gaya, thanks".
+_ADDR_N = r"(?:address(?:es)?|addres|adress|adres|addrs|adrs|addr|location)"
+_ADDR_CHANGE_VERB = (r"(?:change[sd]?|changing|chng|chnge|chnage|update[sd]?|updating|updt|modify|modified|edit|"
+                     r"amend|badal\w*|badl\w*|bdl\w*|shift\w*)")
+_ADDR_DET = r"(?:my|the|our|your|this|that|its|of|in|a|delivery|shipping|home|house|ghar\s+ka|mera|apna)"
+_ADDR_HI = r"(?:पता|पते|एड्रेस|ऐड्रेस|एड्रैस|अड्रेस|पत्ता)"
+_ADDR_TA = r"(?:முகவரி|அட்ரஸ்|அட்ரெஸ்|விலாச)"
+# Not a move: "I moved the slot", "we shifted it to tomorrow".
+_NOT_A_HOUSE = (r"(?!\s+(?:it\b|(?:the|my|your|this|that|our)\s+(?:date|day|deliver\w*|order|slot|time|appointment|"
+                r"booking|parcel|package)))")
+_ADDRESS_CHANGE = _c(
+    rf"\b(?:change\w*|chng|chnge|chnage|update\w*|updt|modify\w*|edit\w*|amend\w*)\s+(?:{_ADDR_DET}\s+){{0,3}}"
+    rf"{_ADDR_N}\b",
+    rf"\b(?:correct|fix)\s+(?:my|the|our|this)\s+(?:delivery\s+)?{_ADDR_N}\b",
+    rf"\b{_ADDR_N}(?:\s+|\s*[-:,]\s*)(?:\w+\s+){{0,2}}?(?:{_ADDR_CHANGE_VERB}|correction)\b",
+    r"\b(?:pata|pate|patta|pta|pte)\s+(?!(?:nahi|nahin|nhi|nai|na|tha|hai|h|chala|chal)\b)(?:\w+\s+)?"
+    r"(?:badal\w*|badl\w*|bdl\w*|change\w*|chng|update\w*)\b",
+    rf"\b(?:{_ADDR_N}|mugavari|vilasam)\s+(?:\w+\s+)?(?:maath\w*|matth\w*|maatr\w*|mathu\w*|mathi(?!yam)\w*|"
+    r"change\s+pann\w*|update\s+pann\w*)",
+    DL + _ADDR_HI + r"(?:\s+\S+){0,2}?\s+(?:बदल|चेंज|अपडेट|शिफ्ट)",
+    DL + r"(?:बदल|चेंज|अपडेट)\S*\s+(?:\S+\s+)?" + _ADDR_HI + DR,
+    TL + _ADDR_TA + r"[஀-௿]*(?:\s+\S+){0,2}?\s*(?:மாற்ற|மாற்று|மாத்த|மாத்து|மாறி|புதுப்பி|அப்டேட்|சேஞ்ச்)",
+)
+_ADDRESS_NEW = _c(
+    rf"\b(?:new|different|another|other|alternate|alternative|naya|nayaa|nya|nayi|naye|"
+    rf"dusr[aei]|doosr[aei]|alag)\s+(?:delivery\s+|shipping\s+|wala\s+|vala\s+)?(?:{_ADDR_N}|pata|pate|pta|pte|jagah)\b",
+    rf"\b(?:pudhu|puthu|pudhiya|puthiya|vera|veru)\s+(?:{_ADDR_N}|mugavari)\b",
+    # "send it to my office address instead", "office wale address pe bhejo", "deliver at my office"
+    rf"\b(?:office|offc|work|workplace|college|hostel)\s+(?:wal[aei]\s+|ka\s+|ke\s+)?(?:{_ADDR_N}|pata|pate|pta|pte)\b",
+    r"\b(?:deliver|send|ship|bring)\s+(?:it\s+|the\s+(?:parcel|order|package)\s+)?(?:to|at)\s+(?:my|our|the)\s+"
+    r"(?:office|workplace|work\s+place)\b",
+    DL + r"(?:नया|नए|नई|नये|दूसरे|दूसरा|दूसरी|अलग)\s+(?:" + _ADDR_HI[3:-1] + r"|जगह)" + DR,
+    TL + r"(?:புதிய|புது|வேறு|வேற|மாற்று)\s*" + _ADDR_TA,
+)
+_ADDRESS_MOVE = _c(
+    r"\b(?:i|we|i'?ve|we'?ve|i\s+have|we\s+have|i\s+had|we\s+had)\s+(?:just\s+|recently\s+|already\s+|now\s+)?"
+    r"(?:moved|shifted|relocated)\b" + _NOT_A_HOUSE,
+    r"\b(?:i\s+am|i'?m|we\s+are|we'?re)\s+(?:now\s+)?(?:moving|shifting|relocating)\b" + _NOT_A_HOUSE,
+    r"\b(?:moved|shifted|relocated)\s+(?:(?:to\s+)?(?:a\s+)?(?:new|different|another)\s+(?:\w+\s+)?"
+    r"(?:house|home|place|flat|city|area|apartment|society|address|location)|house|home|out)\b",
+    r"\bghar\s+(?:\w+\s+)?(?:shift|badal|badl|change)\w*",
+    r"\b(?:main|mai|hum|hm|maine|humne|hamne)\s+(?:\w+\s+)?shift\s+(?:ho|hogay\w*|hogy\w*|kar|kr|kiya|kia)\b",
+    r"\bveed(?:u|a)\s+(?:maath\w*|maari\w*|maaria\w*|shift\w*)",
+    DL + r"घर\s+(?:\S+\s+)?(?:बदल|शिफ्ट|चेंज)", DL + r"(?:मैं|हम|मैंने|हमने)\s+(?:\S+\s+)?शिफ्ट",
+    TL + r"(?:வீடு|வீட்டை|வீட்ட)\s*(?:மாற்றி|மாறி|மாத்தி|ஷிஃப்ட்|ஷிப்ட்)",
+)
+_ADDRESS_WRONG = _c(
+    rf"\b(?:wrong|incorrect|incomplete|old|galat|glt|purana|purani)\s+(?:delivery\s+)?(?:{_ADDR_N}|pata)\b",
+    rf"\b{_ADDR_N}\s+(?:(?:is|was|has|hai|h|on\s+file|(?:on|in)\s+(?:the\s+|my\s+)?(?:order|system|app))\s+){{0,2}}"
+    r"(?:wrong|incorrect|incomplete|different|galat|glt|alag|purana|not\s+correct|not\s+right|changed)\b",
+    r"\bpata\s+(?:\w+\s+)?(?:galat|glt)\b",
+    rf"\b(?:{_ADDR_N}|pata)\s+(?:\w+\s+)?(?:sahi|theek|thik|correct)\s+(?:nahi|nahin|nhi|nai)\b",
+    rf"\b(?:{_ADDR_N}|mugavari)\s+(?:\w+\s+)?(?:thappu|thavaru|sari\s+illa)",
+    DL + _ADDR_HI + r"\s+(?:\S+\s+)?(?:गलत|ग़लत|अलग|अधूरा|सही\s+नहीं|ठीक\s+नहीं)",
+    DL + r"(?:गलत|ग़लत|पुराना|पुराने)\s+" + _ADDR_HI,
+    TL + _ADDR_TA + r"[஀-௿]*\s*(?:\S+\s+)?(?:தவறு|தப்பு|தவறான|சரியில்லை)",
+    TL + r"(?:தவறான|தப்பான|பழைய)\s*" + _ADDR_TA,
+)
+_ADDRESS_KEEP = _c(
+    # "don't change", "no need to update my address", "I don't want the address changed"; not "I did not get any
+    # update, change my address" (the negation must govern the change verb).
+    r"\b(?:don'?t|do\s+not|dont|no\s+need\s+to|not|never|won'?t|dnt|doesn'?t|does\s+not)\s+"
+    r"(?:(?:want|need|have|wish|plan|going)\s+(?:to\s+)?|wanna\s+|gonna\s+|to\s+|be\s+|been\s+|please\s+|pls\s+|ever\s+)?"
+    rf"(?:(?:the|my|it|this|that|our|your)\s+)?(?:(?:delivery|shipping)\s+)?(?:{_ADDR_N}\s+)?(?:change|update|modify)\w*"
+    # ...unless what must not change is the day ("Don't change the date, change the address")
+    r"(?!\s+(?:the\s+|my\s+|your\s+|delivery\s+)?(?:date|day|slot|time|timing)s?\b)",
+    # "naya address nahi chahiye", "नया पता नहीं चाहिए", "புது முகவரி வேண்டாம்"
+    rf"\b(?:new|different|another|naya|nayaa|nya|nayi|naye|dusr[aei]|doosr[aei]|alag)\s+(?:{_ADDR_N}|pata|pate)\s+"
+    r"(?:nahi|nahin|nhi|nai|mat|not|no)\b",
+    DL + r"(?:नया|नए|नई|दूसरा|दूसरे|अलग)\s+" + _ADDR_HI + r"\s+(?:नहीं|मत)",
+    TL + r"(?:புதிய|புது|வேறு|வேற)\s*" + _ADDR_TA + r"\S*\s*(?:வேண்டாம்|வேணாம்|தேவையில்லை)",
+    r"\b(?:no|without)\s+(?:address\s+)?change[sd]?\b", rf"\bsame\s+(?:{_ADDR_N}|pata|jagah)\b",
+    r"\b(?:change|update|badal\w*|badl\w*|maath\w*)\s+(?:mat|na|nahi|nahin|nhi|nai|venda\w*|venam)\b",
+    r"\b(?:mat|na|nahi|nahin|nhi)\s+(?:badal\w*|badl\w*|change)\b", rf"\b(?:{_ADDR_N}|pata)\s+(?:wahi|vahi|same)\b",
+    r"\b(?:galat|glt|wrong|incorrect|thappu|thavaru)\s+(?:nahi|nahin|nhi|nai|illa\w*)\b",
+    r"\bnot\s+(?:wrong|incorrect)\b", r"\b(?:is|was)\s+(?:not|never)\s+(?:wrong|incorrect)\b",
+    DL + r"(?:बदल\S*|चेंज)\s+(?:मत|ना|नहीं)" + DR, DL + r"(?:मत|नहीं)\s+बदल", DL + r"वही\s+" + _ADDR_HI,
+    DL + _ADDR_HI + r"\s+वही", DL + r"(?:गलत|ग़लत)\s+नहीं",
+    TL + r"(?:மாற்ற|மாத்த)\S*\s*(?:வேண்டாம்|வேணாம்|தேவையில்லை)", TL + r"அதே\s*" + _ADDR_TA,
+    TL + r"(?:தவறு|தப்பு)\s*(?:இல்லை|இல்ல)",
+)
+# A request marker ("I want to", "can you", "karna hai", "बदल दो", "மாற்ற வேண்டும்"): the message asks for
+# the change, even as a question ("Can you deliver to a different address?").
+_ADDRESS_ASK = _c(
+    r"\b(?:want|wanna|need|needs|please|pls|plz|kindly|can|could|would|will\s+you|how|let\s+me|have\s+to|must|"
+    r"should|id\s+like)\b",
+    r"\b(?:karna|krna|karni|krni|karwana|krwana|karvana|karwa\w*|krwa\w*|karo|kro|kar\s+do|kr\s+do|kardo|krdo|"
+    r"kar\s+dijiye|kr\s+dijiye|kijiye|kariye|kriye|chahiye|chaiye|chahie|chahta|chahti|chahte|badlo|badal\s+do|"
+    r"badaldo|badalna|badlna|badalwa\w*|bhejo|bhej\s+do|bhejdo|venum|vendum|maathanum|maathunga|pannunga|"
+    r"pannanum|anuppunga|sakte|skte|sakti|skti|sakta|skta|sakenge|skenge|mudiyuma)\b",
+    DL + r"(?:करना|करवाना|कराना|कर\s+दो|कर\s+दीजिए|कीजिए|करो|चाहिए|चाहता|चाहती|बदलना|बदलवा|बदल\s+दो|बदलो|"
+    r"बदल\s+दीजिए|भेजो|भेज\s+दो|सकते|सकती|सकता|सकेंगे)",
+    TL + r"(?:வேண்டும்|வேணும்|மாற்றணும்|மாற்றுங்க|மாத்தணும்|மாத்துங்க|மாற்றவும்|அனுப்புங்க|முடியுமா)",
+)
+# The change already happened ("address update ho gaya", "has my address been updated?").
+_ADDRESS_STATUS = _c(
+    r"\b(?:updated|changed|modified|corrected)\b",
+    r"\b(?:ho\s*(?:gaya|gya|gayi|gyi|gai|chuka|chuki)|hogaya|hogya|hogyi|hua|hui|kar\s+diya|kr\s+diya|kr\s+dia|"
+    r"kardiya|krdiya|krdia|badal\s+(?:gaya|gya|diya|dia)|badla)\b",
+    DL + r"(?:हो\s*गया|हो\s*गई|हुआ|हुई|कर\s+दिया|बदल\s+गया|बदल\s+दिया|बदला)" + DR,
+    TL + r"(?:மாற்றப்பட்ட|மாறிவிட்ட|மாறிடுச்ச|மாத்திட்டீங்க|மாற்றிவிட்டீர்கள|ஆயிடுச்ச|ஆச்சா|ஆகிவிட்ட)",
+)
+_ACK = _c(r"\b(?:thanks|thank|thx|thnx|tq|ty|great|ok|okay|okk|cool|nice|good|super|shukriya|dhanyavad|dhanyawad|"
+          r"nandri)\b", DL + r"(?:धन्यवाद|शुक्रिया)", TL + r"நன்றி", "👍", "🙏")
+_FIRST_PERSON = _c(
+    r"\b(?:i|ive|im|we|weve|my|our|me|mera|meri|mere|maine|mujhe|hum|humne|hamne|humara|hamara|main|mai)\b",
+    DL + r"(?:मेरा|मेरी|मेरे|मैंने|मैं|हमने|हमारा|हम|मुझे)" + DR, TL + r"(?:என்|எனது|நான்|நாங்க|எங்க|எங்கள்)",
+)
+_QUESTION_START = _c(r"^(?:has|have|is|was|did|does|do|are|kya)\b", r"\bkya$", DL + r"^क्या" + DR)
+
+
+def _address_request(low: str) -> str | None:
+    """"change" / "new" / "move" / "wrong" when the message asks to change the delivery address, else None.
+
+    Without a request marker ("I want to", "karna hai", "बदल दो"), a question about a new, wrong or moved
+    address ("is the new address saved?") is not a request, and neither is news that the change happened
+    ("address update ho gaya, thanks", "has my address been updated?") unless the customer says it of
+    themselves ("my address has changed", "mera address change ho gaya hai").
+    """
+    # "Don't change the address" cancels the change words it covers; a change asked for elsewhere in the
+    # message still counts ("Don't change the date, change the address", "date mat badlo, address badlo").
+    keep = [m.span() for m in _ADDRESS_KEEP.finditer(low)]
+    flat = low.replace("'", "")
+    asks = bool(_ADDRESS_ASK.search(flat))
+    question = low.rstrip().endswith("?") or bool(_QUESTION_START.search(low.strip(" ?.!")))
+    if not asks and _ADDRESS_STATUS.search(low) and (question or _ACK.search(low) or not _FIRST_PERSON.search(flat)):
+        return None
+    for kind, rx in (("change", _ADDRESS_CHANGE), ("new", _ADDRESS_NEW), ("move", _ADDRESS_MOVE),
+                     ("wrong", _ADDRESS_WRONG)):
+        if any(not any(m.start() < end and start < m.end() for start, end in keep) for m in rx.finditer(low)):
+            return kind if kind == "change" or asks or not question else None
+    return None
+
+
+def _keeps_address(low: str) -> bool:
+    """"Don't change the address" / "naya address nahi chahiye" / "same address", with no change asked for."""
+    return bool(_ADDRESS_KEEP.search(low)) and _address_request(low) is None
+
+
 _WANT_DELIVERY = _c(
     r"\b(?:want|need)\s+(?:it|this|the\s+(?:parcel|order|package|delivery|product|item))\b",
     r"\bplease\s+deliver\b", r"\bdeliver\s+(?:it|again)\b", r"\bsend\s+(?:it\s+)?again\b",
@@ -445,7 +596,7 @@ _EMOJI_NO = "👎❌✖🚫"
 _AFFIRM_PHRASE = _c(
     r"\b(?:go\s+for\s+it|go\s+ahead|do\s+it|book\s+it|confirm\s+it|lets\s+do\s+it|let'?s\s+do\s+it|"
     r"sounds\s+good|looks\s+good|that\s+works|works\s+for\s+me|please\s+proceed|"
-    r"kar\s+do|kardo|kar\s+dijiye|kar\s+dijie)\b",
+    r"kar\s+do|kardo|kar\s+dijiye|kar\s+dijie|kr\s+do|krdo|kr\s+dijiye|krdijiye)\b",
     DL + r"कर\s+(?:दो|दीजिए|दीजिये|दें)", TL + r"(?:பண்ணுங்க|பண்ணுங்கள்)",
 )
 
@@ -533,17 +684,25 @@ _DAY_TABLE: list[tuple[Value, re.Pattern[str]]] = [
            TL + r"இன்னிக்கு", r"\b(?:inniki|inniku|innikku|innaiku|innaikku|indru|inaiku)\b")),
 ]
 
+# Tanglish weekday endings: "sevvai", "sevvaikku", "velli kizhamai", "sani kelama", "nyayiru andru".
+_TA_DAY_SUFFIX = r"(?:\s*(?:kizh?a?mai|kilamai|kelamai|kizhama|kelama|kilama))?(?:kk?u|kki|la|le|andru|anniki)?\b"
+
 _WEEKDAY_TABLE: list[tuple[Value, re.Pattern[str]]] = [
-    (0, _c(r"\bmonday\b", r"\bmon\b", r"\bsom[vw]aa?r\b", DL + r"सोमवार", TL + r"திங்க")),
-    (1, _c(r"\btuesday\b", r"\btues?\b", r"\bmangal(?:[vw]aa?r)?\b", DL + r"मंगलवार", TL + r"செவ்வாய்")),
+    (0, _c(r"\bmonday\b", r"\bmon\b", r"\bsom[vw]aa?r\b", DL + r"सोमवार", TL + r"திங்க",
+           r"\bthinga?l" + _TA_DAY_SUFFIX)),
+    (1, _c(r"\btuesday\b", r"\btues?\b", r"\bmangal(?:[vw]aa?r)?\b", DL + r"मंगलवार", TL + r"செவ்வாய்",
+           r"\bsev+aa?y?i" + _TA_DAY_SUFFIX)),
     (2, _c(r"\bwedn?e?s?day\b", r"\bwensday\b", r"\bwed\b", r"\bbudh(?:[vw]aa?r)?\b", DL + r"बुधवार",
-           TL + r"புதன்")),
+           TL + r"புதன்", r"\b(?:budh|budd|puth|pudh)an" + _TA_DAY_SUFFIX)),
     (3, _c(r"\bthursday\b", r"\bthurs?\b", r"\bthu\b", r"\bguru[vw]aa?r\b", r"\bbrihaspati[vw]aa?r\b",
-           r"\bveer[vw]aa?r\b", DL + r"गुरुवार", DL + r"बृहस्पतिवार", DL + r"वीरवार", TL + r"வியாழ")),
-    (4, _c(r"\bfriday\b", r"\bfri\b", r"\bshukra(?:[vw]aa?r)?\b", DL + r"शुक्रवार", TL + r"வெள்ளி")),
-    (5, _c(r"\bsaturday\b", r"\bsat\b", r"\bshani(?:[vw]aa?r)?\b", DL + r"शनिवार", TL + r"சனி")),
+           r"\bveer[vw]aa?r\b", DL + r"गुरुवार", DL + r"बृहस्पतिवार", DL + r"वीरवार", TL + r"வியாழ",
+           r"\bviyaa?(?:zh|z|l|lz)an" + _TA_DAY_SUFFIX)),
+    (4, _c(r"\bfriday\b", r"\bfri\b", r"\bshukra(?:[vw]aa?r)?\b", DL + r"शुक्रवार", TL + r"வெள்ளி",
+           r"\bvel+i" + _TA_DAY_SUFFIX)),
+    (5, _c(r"\bsaturday\b", r"\bsat\b", r"\bshani(?:[vw]aa?r)?\b", DL + r"शनिवार", TL + r"சனி",
+           r"\bsani" + _TA_DAY_SUFFIX)),
     (6, _c(r"\bsunday\b", r"\bravi[vw]aa?r\b", r"\b(?:it|et)[vw]aa?r\b", DL + r"रविवार", DL + r"इतवार",
-           TL + r"ஞாயிற", TL + r"ஞாயிறு")),
+           TL + r"ஞாயிற", TL + r"ஞாயிறு", r"\b(?:ny|gn|n)aa?yi?(?:r|th)u" + _TA_DAY_SUFFIX)),
 ]
 
 # Absolute dates: "24th", "on the 24th", "24 Dec", "Dec 24", "23/12", "24 तारीख", "24 டிசம்பர்", "Christmas".
@@ -560,8 +719,10 @@ for _i, _names in enumerate((
 _MONTH_ALT = "|".join(sorted((re.escape(k) for k in _MONTHS), key=len, reverse=True))
 _ORD = r"(?:st|nd|rd|th|वीं|ஆம்)"
 # Words after an ordinal that make it part of an address ("2nd Cross", "3rd floor"), not a date.
-_ADDRESS_AFTER_ORDINAL = (r"(?:cross|floor|flr|fl|main|street|st|road|rd|block|lane|stage|phase|sector|sec|avenue|"
-                          r"ave|building|bldg|house|flat|wing|tower|gali|marg|nagar|colony|layout|line)\b")
+_ADDRESS_AFTER_ORDINAL = (r"(?:(?:cross|floor|flr|fl|main|street|st|road|rd|block|lane|stage|phase|sector|sec|avenue|"
+                          r"ave|building|bldg|house|flat|wing|tower|gali|marg|nagar|colony|layout|line)\b|"
+                          r"क्रॉस|क्रास|रोड|मेन|स्ट्रीट|फ्लोर|मंज़िल|मंजिल|ब्लॉक|लेन|सेक्टर|गली|मार्ग|कॉलोनी|नगर|"
+                          r"கிராஸ்|க்ராஸ்|ரோடு|ரோட்|தெரு|மெயின்|சாலை|மாடி|பிளாக்|லேன்)")
 _ABS_DATE = _c(
     rf"\b(?P<d1>[0-3]?\d)\s*{_ORD}?\s*(?:of\s+)?(?P<m1>{_MONTH_ALT})(?![a-z஀-௿ऀ-ॿ])",
     rf"(?<![a-z])(?P<m2>{_MONTH_ALT})\s+(?P<d2>[0-3]?\d)(?:{_ORD})?\b",
@@ -857,7 +1018,7 @@ _ADDRESS_TALK = _c(
 )
 _CHATTER = _c(
     r"\b(?:wrong|incorrect|incomplete|missing|galat|glt|mistake|not\s+correct|change|update|correction|"
-    r"sorry|maaf)\b",
+    r"sorry|maaf|moved|shifted|relocated|moving|shifting|relocating)\b",
     DL + r"(?:गलत|ग़लत|अधूरा|माफ़|माफ)", TL + r"(?:தவறு|தப்பு|சரியில்லை|மன்னிக்க)",
 )
 _UNIT_START = (r"(?:flat|house|h\.?\s*no|plot|door|shop|villa|room|apt|qtr|quarter|#|no\.|[A-Za-z]?-?\d|"
@@ -878,19 +1039,128 @@ _LEAD_INS = [
 _TRAIL_WORDS = _c(r"\s+(?:please|pls|plz|thanks|thank\s+you|ji|hai|h|है|bhaiya|sir)$")
 _TRAIL_PUNCT = re.compile(r"[\s.!?।,;:\-–]+$")
 _LEAD_PUNCT = re.compile(r"^[\s.!?।,;:\-–]+")
-_ABBREV_END = _c(r"\b(?:no|nr|opp|st|rd|apt|bldg|flr|h\.no|hno|sec|ph|dr|mr|mrs|ms)\.$", r"(?:^|\s)(?:नं|न)\.$")
+_ABBREV_END = _c(r"\b(?:no|nr|opp|st|rd|apt|bldg|flr|h\.no|hno|sec|ph|dr|mr|mrs|ms)\.$", r"(?:^|\s)(?:नं|न)\.$",
+                 # initials: "J.P. Nagar", "ஜே.பி. நகர்", "जे.पी. नगर"
+                 r"(?:^|\s)(?:[a-z]\.){2,}$", r"(?:^|\s)(?:[஀-௿]{1,3}\.){2,}$", r"(?:^|\s)(?:[ऀ-ॿ]{1,3}\.){2,}$")
 _FILLER_WORD = (r"(?:sorry|ok|okay|hi|hello|haan|ha|ji|yes|please|pls|sir|madam|bhaiya|bhai|thanks|"
-                r"thank\s+you|hai|h|है|जी|धन्यवाद|நன்றி)")
+                r"thank\s+you|hai|h|no|nope|nah|nahi|nahin|nhi|actually|wait|है|जी|नहीं|धन्यवाद|நன்றி|இல்லை)")
 _FILLER_CLAUSE = _c(rf"^{_FILLER_WORD}(?:\s+{_FILLER_WORD})*$")
-# The city travels in its own field (taken from the NDR), so a trailing city name is not part of line1.
-_CITY_CLAUSE = _c(
-    r"^(?:pune|mumbai|bombay|navi\s+mumbai|thane|delhi|new\s+delhi|noida|greater\s+noida|gurgaon|gurugram|"
-    r"faridabad|ghaziabad|bangalore|bengaluru|chennai|madras|hyderabad|secunderabad|kolkata|calcutta|"
-    r"ahmedabad|jaipur|lucknow|kanpur|patna|indore|bhopal|nagpur|surat|vadodara|chandigarh|kochi|cochin|"
-    r"coimbatore|madurai|trichy|tiruchirappalli|salem|mysore|mysuru|visakhapatnam|vizag|bhubaneswar|"
-    r"पुणे|मुंबई|दिल्ली|नई\s+दिल्ली|नोएडा|गुड़गांव|गुरुग्राम|बेंगलुरु|चेन्नई|हैदराबाद|कोलकाता|जयपुर|लखनऊ|पटना|"
-    r"இந்தூர்|சென்னை|கோயம்புத்தூர்|மதுரை|திருச்சி|சேலம்|பெங்களூரு)$"
+# The city travels in its own field, so a city name (or its shorthand: "blr", "Bombay", "dilli") is not part of
+# line1. Canonical name -> what customers type for it.
+_CITY_NAMES: dict[str, str] = {
+    "Bengaluru": "blr bglr blore bangalore bengaluru bengalooru banglore bangaluru bengalore बेंगलुरु बेंगलूरु "
+                 "बैंगलोर बंगलौर பெங்களூரு பெங்களூர்",
+    "Mumbai": "mum mumbai bombay bom bambai मुंबई बंबई மும்பை",
+    "Navi Mumbai": "navi_mumbai", "Thane": "thane ठाणे",
+    "Delhi": "del delhi dilli new_delhi दिल्ली नई_दिल्ली டெல்லி",
+    "Noida": "noida नोएडा", "Greater Noida": "greater_noida",
+    "Gurugram": "ggn gurgaon gurugram गुड़गांव गुड़गाँव गुरुग्राम",
+    "Faridabad": "faridabad", "Ghaziabad": "ghaziabad",
+    "Hyderabad": "hyd hyderabad hyderbad हैदराबाद ஹைதராபாத்", "Secunderabad": "secunderabad",
+    "Chennai": "chn chennai madras चेन्नई சென்னை",
+    "Pune": "pune poona पुणे புனே",
+    "Kolkata": "kol kolkata cal calcutta कोलकाता கொல்கத்தா",
+    "Ahmedabad": "ahmedabad amdavad", "Jaipur": "jaipur जयपुर", "Lucknow": "lucknow लखनऊ", "Kanpur": "kanpur",
+    "Patna": "patna पटना", "Indore": "indore இந்தூர்", "Bhopal": "bhopal", "Nagpur": "nagpur", "Surat": "surat",
+    "Vadodara": "vadodara baroda", "Chandigarh": "chandigarh", "Kochi": "kochi cochin",
+    "Coimbatore": "coimbatore kovai கோயம்புத்தூர் கோவை", "Madurai": "madurai மதுரை",
+    "Tiruchirappalli": "trichy tiruchirappalli திருச்சி", "Salem": "salem சேலம்", "Mysuru": "mysore mysuru",
+    "Visakhapatnam": "visakhapatnam vizag", "Bhubaneswar": "bhubaneswar",
+}
+_CITY_OF: dict[str, str] = {
+    unicodedata.normalize("NFC", alias.replace("_", " ")): canonical
+    for canonical, aliases in _CITY_NAMES.items() for alias in aliases.split()
+}
+# States and the country after the city ("Bengaluru, Karnataka") are dropped from line1 too.
+_REGION_CLAUSE = _c(r"^(?:karnataka|maharashtra|tamil\s*nadu|telangana|haryana|uttar\s+pradesh|west\s+bengal|gujarat|"
+                    r"rajasthan|kerala|delhi\s+ncr|ncr|india|कर्नाटक|महाराष्ट्र|तमिलनाडु|தமிழ்நாடு)$")
+# Only unmistakable names are cut off the end of a clause ("7th cross rd hoodi blr"); short ones such as
+# "del" or "cal" count only as a clause of their own.
+_TRAILING_CITY = _c(
+    r"^(?P<rest>.*\S)\s+(?P<city>blr|bglr|blore|bangalore|bengaluru|banglore|hyd|hyderabad|ggn|gurgaon|gurugram|"
+    r"pune|mumbai|navi\s+mumbai|chennai|kolkata|noida|greater\s+noida|new\s+delhi|delhi)(?:\s+city)?$"
 )
+# "kal sham, 7th cross rd hoodi, blr ye address pe": words pointing at the address are not part of it
+# ("ye address pe", "is pate par", "to this address", "deliver here", "इस पते पर", "இந்த முகவரிக்கு").
+_ADDRESS_DEIXIS = _c(
+    r"\b(?:(?:please|pls|plz|kindly)\s+)?(?:(?:deliver|send|bring|ship)\s+(?:it\s+|the\s+(?:parcel|order|package)\s+)?)?"
+    rf"(?:to|at|on)\s+(?:this|that|the\s+(?:following|below|above))\s+{_ADDR_N}\b(?:\s+(?:please|pls|plz|instead))?",
+    rf"\b(?:this|that)\s+(?:is\s+)?(?:(?:the|my|our)\s+)?(?:new\s+|correct\s+|delivery\s+)?{_ADDR_N}\b",
+    r"\b(?:deliver|send|bring)\s+(?:it\s+)?here\b",
+    r"\b(?:ye|yeh|is|iss|isi|issi|es|ess)\s+(?:wal[aei]\s+|val[aei]\s+)?(?:address|addr|adress|addres|pate|pte|pata|"
+    r"pta|patte|jagah|location)\b(?:\s+(?:pe|par|pr|p|me|mein|mai|main|ko|tak))?(?:\s+(?:hi\s+)?(?:bhej\w*|"
+    r"deliver(?:\s+kar\w*)?|de\s+(?:do|dena|dijiye)|la\s+(?:do|dena)|aana|aao|aaiye|aa\s+jao|chahiye))?",
+    DL + r"(?:इस|यह|ये|इसी)\s+(?:पते|पता|एड्रेस|ऐड्रेस|जगह)\s*(?:पर|पे|में|को)?(?:\s+(?:भेज\S*|डिलीवर\S*|लाना|आना|आइए))?",
+    TL + r"(?:இந்த|இந்தா)\s*(?:முகவரி|அட்ரஸ்|அட்ரெஸ்)\S*(?:\s+(?:அனுப்பு\S*|கொண்டு\s+வா\S*))?",
+)
+
+
+def canonical_city(name: str | None) -> str | None:
+    """"blr" / "Bangalore" / "बेंगलुरु" -> "Bengaluru"; an unknown name comes back tidied; None for blank."""
+    if not name or not name.strip():
+        return None
+    key = unicodedata.normalize("NFC", " ".join(_strip_punct(name).split()))
+    key = re.sub(r"\s+city$", "", key)
+    return _CITY_OF.get(key) or name.strip()
+
+
+def _city_clause(clause: str) -> str | None:
+    """The canonical city if the clause is only a city ("blr", "Bangalore city"), "" for a state, else None."""
+    key = unicodedata.normalize("NFC", " ".join(_strip_punct(clause).split()))
+    key = re.sub(r"\s+city$", "", key)
+    if key in _CITY_OF:
+        return _CITY_OF[key]
+    return "" if _REGION_CLAUSE.match(key) else None
+
+
+# A house/flat/door number: a number that is not an ordinal ("7th cross", "2nd floor", "4வது தெரு") or the
+# number of a street, sector, floor or lane ("Sector 15", "Lane 3", "Road No. 12", "गली 4").
+_ORDINAL_AFTER = re.compile(r"(?:st|nd|rd|th)\b|\s*(?:वीं|वां|वा)|\s*(?:வது|ஆவது|ஆம்)", re.IGNORECASE)
+_STREET_NUMBER_BEFORE = re.compile(
+    r"(?:\b(?:sector|sec|phase|ph|stage|lane|ln|road|rd|street|st|cross|main|gali|galli|floor|flr|ward|zone|km)"
+    r"\.?|गली|सेक्टर|फेज़|फेज|மாடி|தெரு|சாலை)\s*(?:no\.?|number|num|#|नंबर|नं\.?|எண்)?\s*[-:.#]?\s*$",
+    re.IGNORECASE,
+)
+_UNIT_WORD = (r"(?:house|h\.?\s?no|hno|flat|door|plot|villa|room|shop|apt|apartment|qtr|quarter|bungalow|no|"
+              r"मकान|फ्लैट|फ़्लैट|प्लॉट|घर|வீடு|வீட்டு|கதவு|ஃப்ளாட்|பிளாட்)")
+_UNIT_LEAD = re.compile(rf"(?:\b|^){_UNIT_WORD}\.?\s*(?:no\.?|number|num|nr|#|नंबर|नं\.?|எண்)?\s*[-:.#]?\s*"
+                        r"(?:[A-Za-z]{1,2}\s?[-/]?\s?)?$|#\s*$|\b[A-Za-z]{1,2}\s?[-/]?\s?$", re.IGNORECASE)
+_UNIT_TAIL = re.compile(r"(?:\s?[-/]\s?[A-Za-z]?\d+[A-Za-z]?)*(?:[A-Za-z](?![A-Za-z]))?")
+_UNIT_ONLY_FILLER = re.compile(r"^(?:(?:it\s+is|it'?s|is|my|the|its|hai|h)\s+)*|(?:\s+(?:hai|h|he|is|please|pls))+$",
+                               re.IGNORECASE)
+
+
+def house_number_span(text: str | None) -> tuple[int, int] | None:
+    """Span of the house/flat/door number in an address line (with its "Flat"/"House no" word), else None.
+
+    "house no 42, 7th cross rd" -> the span of "house no 42"; "7th cross rd, Hoodi" -> None.
+    """
+    if not text:
+        return None
+    for m in re.finditer(r"(?<!\d)\d+(?!\d)", text):
+        start, end = m.span()
+        if _ORDINAL_AFTER.match(text, end) or _STREET_NUMBER_BEFORE.search(text[:start]):
+            continue
+        lead = _UNIT_LEAD.search(text[:start])
+        if lead is not None:
+            start = lead.start()
+        tail = _UNIT_TAIL.match(text, end)
+        return start, (tail.end() if tail else end)
+    return None
+
+
+def has_house_number(text: str | None) -> bool:
+    """True if the address line carries a house/flat/door number (see `house_number_span`)."""
+    return house_number_span(text) is not None
+
+
+def is_unit_only(text: str | None) -> bool:
+    """True if the line is only a house/flat number ("house no 42", "Flat 9", "B-404", "42")."""
+    if not text:
+        return False
+    core = _UNIT_ONLY_FILLER.sub("", text.strip(" .,;:-")).strip(" .,;:-")
+    span = house_number_span(core)
+    return span is not None and span == (0, len(core))
 # Prose around an address ("The guy said he could not find it but ..."): long, digit-free, verb-heavy.
 _PROSE = _c(r"\b(?:said|could|couldn'?t|would|was|were|been|waiting|frustrat\w*|courier|guy|delivery\s+boy|"
             r"called|told|tried|because|but|since|really|week|days?|please\s+make\s+sure)\b")
@@ -989,7 +1259,34 @@ def _is_noise_clause(clause: str) -> bool:
         return False
     if _CHATTER.search(clause) or _FILLER_CLAUSE.match(clause):
         return True
+    # "address badal do, flat 701" / "naya address chahiye, ..." / "முகவரி மாற்றணும், ...": the request is not a piece.
+    if any(rx.search(clause) for rx in (_ADDRESS_CHANGE, _ADDRESS_NEW, _ADDRESS_MOVE, _ADDRESS_WRONG)):
+        return True
     return bool(_last_value(clause, _DAY_TABLE) is not None or _last_value(clause, _SLOT_TABLE) is not None)
+
+
+_TIME_LINK = _c(r"^(?:ko|ke|me|mein|at|on|by|in\s+the|के|को|में)\b\s*", r"\s*\b(?:ko|ke|at|on|by|के|को)$")
+
+
+def _trim_time_words(clause: str) -> str:
+    """Day and slot words typed into the address without a comma: "kal sham 7th cross rd" -> "7th cross rd"."""
+    original = clause
+    for _ in range(4):
+        spans = sorted(m.span() for _, rx in (*_DAY_TABLE, *_WEEKDAY_TABLE, *_SLOT_TABLE) for m in rx.finditer(clause))
+        cut = None
+        for start, end in spans:
+            if not clause[:start].strip():
+                cut = _TIME_LINK.sub("", clause[end:].lstrip(" ,"), count=1)
+                break
+            if not _TIME_LINK.sub("", clause[end:].strip(" ,.!"), count=1).strip(" ,.!"):
+                cut = _TIME_LINK.sub("", clause[:start].rstrip(" ,"), count=1)
+                break
+        if cut is None or cut == clause:
+            break
+        clause = cut.strip()
+    if clause != original and not (re.search(r"\d", clause) or _ADDRESS_WORDS.search(clause)):
+        return original
+    return clause
 
 
 def _is_address_sentence(clauses: list[str]) -> bool:
@@ -1005,11 +1302,49 @@ class _Address:
     landmark: str | None
     pincode: str | None
     talk: bool          # the customer talked about the address
+    city: str | None = None
+
+
+def _split_city(parts: list[str]) -> tuple[list[str], str | None]:
+    """Take the city (and state) out of the address clauses: "7th cross rd hoodi", "blr" -> city Bengaluru."""
+    city: str | None = None
+    kept: list[str] = []
+    for part in parts:
+        found = _city_clause(part)
+        if found is None:
+            kept.append(part)
+        elif found:
+            city = found
+    if kept:
+        m = _TRAILING_CITY.match(kept[-1])
+        if m and (re.search(r"\d", m.group("rest")) or _ADDRESS_WORDS.search(m.group("rest"))):
+            kept[-1] = _clean(m.group("rest"))
+            city = canonical_city(m.group("city"))
+    return kept, city
+
+
+# City shorthand too short to trust inside a lead-in ("my mum's address: ..." is not Mumbai).
+_LEAD_CITY_SKIP = frozenset({"mum", "bom", "del", "cal", "kol", "chn"})
+
+
+def _lead_in_city(clause: str, stripped: str) -> str | None:
+    """A city named in the words cut off before the address: "mumbai ka address: flat 12" -> "Mumbai"."""
+    at = clause.rfind(stripped) if stripped else len(clause)
+    words = _strip_punct(clause[:max(at, 0)]).split()
+    for size in (2, 1):
+        for i in range(len(words) - size + 1):
+            key = unicodedata.normalize("NFC", " ".join(words[i:i + size]))
+            if key in _CITY_OF and key not in _LEAD_CITY_SKIP:
+                return _CITY_OF[key]
+    return None
 
 
 def _extract_address(text: str) -> _Address:
+    talk = bool(_ADDRESS_TALK.search(text) or _ADDRESS_DEIXIS.search(text))
+    text = _ADDRESS_DEIXIS.sub(", ", text)
     pincode, rest = _extract_pincode(text)
     landmark: str | None = None
+    lead_city: str | None = None
     sentences: list[list[str]] = []
     for sentence in _sentences(rest):
         clauses: list[str] = []
@@ -1028,20 +1363,23 @@ def _extract_address(text: str) -> _Address:
             clauses.pop(0)
         while clauses and _is_noise_clause(clauses[-1]):
             clauses.pop()
+        if clauses:
+            clauses[0] = _trim_time_words(clauses[0])
+            clauses[-1] = _trim_time_words(clauses[-1])
         if not clauses or not _is_address_sentence(clauses):
             continue
-        clauses[0] = _strip_lead_in(clauses[0])
+        first = clauses[0]
+        clauses[0] = _strip_lead_in(first)
+        lead_city = lead_city or _lead_in_city(first, clauses[0])
         sentences.append([c for c in (_clean(c) for c in clauses) if c])
     if any(_strong_address(", ".join(s)) for s in sentences):
         # A real address is present: drop the story around it ("The guy said he could not find it but ...").
         sentences = [s for s in sentences if re.search(r"\d", ", ".join(s))
                      or not (_PROSE.search(", ".join(s)) or len(", ".join(s).split()) > 6)]
-    line_parts = [c for s in sentences for c in s]
-    while len(line_parts) > 1 and _CITY_CLAUSE.match(line_parts[-1]):
-        line_parts.pop()
-    line1 = ", ".join(line_parts) or None
-    return _Address(line1=line1, landmark=landmark or None, pincode=pincode,
-                    talk=bool(_ADDRESS_TALK.search(text)))
+    line_parts, city = _split_city([c for s in sentences for c in s])
+    line1 = ", ".join(p for p in line_parts if p) or None
+    return _Address(line1=line1, landmark=landmark or None, pincode=pincode, talk=talk,
+                    city=city or (lead_city if line1 else None))
 
 
 def _strong_address(line1: str | None) -> bool:
@@ -1054,7 +1392,8 @@ def _strong_address(line1: str | None) -> bool:
 
 _ADDRESS_EXPECTING = {"line1", "address", "landmark", "pincode"}
 _INTENT_LEXICONS = (_ABUSE_SEVERE, _ABUSE_STRONG, _ABUSE_SOFT, _DISCOUNT, _HUMAN, _RTO_STRONG, _RTO_WEAK,
-                    _PREPAID, _WANT_DELIVERY, _OFF_TOPIC, _ALREADY_PAID)
+                    _PREPAID, _WANT_DELIVERY, _OFF_TOPIC, _ALREADY_PAID, _ADDRESS_CHANGE, _ADDRESS_NEW,
+                    _ADDRESS_MOVE, _ADDRESS_WRONG)
 # A delivery request made after a refusal in the same message ("I didn't order this... deliver tomorrow").
 _DELIVER_VERB = _c(r"\b(?:deliver\w*|send\s+it|bring\s+it|come|aao|aana|aa\s+jao|bhej\w*|vaanga|anupp\w*)\b",
                    DL + r"(?:भेज|आ\s+जा|आना|दे\s+जा)", TL + r"(?:அனுப்பு|வாங்க|கொண்டு\s+வா)")
@@ -1077,6 +1416,7 @@ class _Fields:
     line1: str | None = None
     landmark: str | None = None
     pincode: str | None = None
+    city: str | None = None
 
     @property
     def has_date(self) -> bool:
@@ -1108,6 +1448,7 @@ def _extract_fields(text: str, ctx: ParseContext) -> _Fields:
         fields.pincode = address.pincode
         fields.landmark = address.landmark
         fields.line1 = address.line1
+        fields.city = address.city
     if fields.line1 and fields.has_date and not (address.pincode or address.landmark or address.talk
                                                  or _strong_address(fields.line1)):
         # "kal 10 baje" in an address context is a time, not a house number.
@@ -1187,7 +1528,7 @@ def _refusal_end(low: str) -> int:
     return end
 
 
-def _business_intent(low: str, fields: _Fields, off_topic: bool) -> str | None:
+def _business_intent(low: str, fields: _Fields, off_topic: bool, keep: bool = False) -> str | None:
     refusal = _refusal_end(low)
     if refusal >= 0:
         later_request = fields.has_date and (_DELIVER_VERB.search(low, refusal) or _WANT_DELIVERY.search(low, refusal))
@@ -1195,14 +1536,21 @@ def _business_intent(low: str, fields: _Fields, off_topic: bool) -> str | None:
             return "refuse_rto"
     if fields.has_address:
         return "address_update"
+    # An address change with no address yet: the engine asks for the new address.
+    request = _address_request(low)
+    if request in ("change", "new"):
+        return "address_update"
     if _PREPAID.search(low):
         return "prepaid"
     if fields.has_date and not (off_topic and fields.slot is None):
         return "reattempt"
-    negated = _spans(_RTO_NEGATED, low)
+    if request in ("move", "wrong"):
+        return "address_update"
+    # "I don't want to change the address" / "naya address nahi chahiye" keep the address: not a return.
+    negated = _spans(_RTO_NEGATED, low) + _spans(_ADDRESS_KEEP, low)
     if any(not _overlaps(m.span(), negated) for m in _RTO_WEAK.finditer(low)):
         return "refuse_rto"
-    if _WANT_DELIVERY.search(low):
+    if keep or _WANT_DELIVERY.search(low):
         return "want_delivery"
     return None
 
@@ -1221,14 +1569,16 @@ def parse(text: str, ctx: ParseContext) -> Parsed:
     _bare_reply(norm, ctx, fields)
     actionable = fields.has_address or fields.has_date
     off_topic = bool(_OFF_TOPIC.search(low))
-    business = _business_intent(low, fields, off_topic)
+    keep = not fields.has_address and _keeps_address(low)
+    business = _business_intent(low, fields, off_topic, keep)
 
     def result(intent: str, confidence: float, with_fields: bool = True, affirmed: bool = False) -> Parsed:
         if not with_fields:
             return Parsed(intent, language, confidence=confidence)
         return Parsed(intent, language, day_offset=fields.day_offset, weekday=fields.weekday,
                       slot=fields.slot, line1=fields.line1, landmark=fields.landmark,
-                      pincode=fields.pincode, confidence=confidence, affirmed=affirmed)
+                      pincode=fields.pincode, confidence=confidence, affirmed=affirmed, city=fields.city,
+                      keep_address=keep)
 
     # Words inside the address the customer just gave are place names, not requests or insults
     # ("near Discount Bazaar", "Chor Bazaar ke paas").
@@ -1263,7 +1613,11 @@ def parse(text: str, ctx: ParseContext) -> Parsed:
         tokens = _yes_no_tokens(norm)
         says_yes = leading == "affirm" or any(t in _AFFIRM_ANYWHERE for t in tokens)
         says_no = any(t in _DENY_WORDS for t in tokens)
-        if says_yes and not says_no and agrees:
+        # "Haan, aur kal shaam bhej dena" at the address read-back: yes to the address, plus a delivery day
+        # (the engine writes the address, then reads the day back on its own).
+        adds_day = (pending == "address_update" and business == "reattempt" and fields.has_date
+                    and not fields.has_address)
+        if says_yes and not says_no and (agrees or adds_day):
             # "Yes, tomorrow evening is perfect": a yes restating the details. With fields it stays a
             # correction (marked affirmed); the engine executes it only if the fields match the read-back.
             if actionable:

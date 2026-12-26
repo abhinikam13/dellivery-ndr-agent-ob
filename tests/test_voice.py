@@ -121,8 +121,18 @@ async def test_call_request_goes_to_twilio_with_demo_number_and_menu(voice_env):
     assert form["To"] == DEMO_TO
     assert form["From"] == "+15005550006"
     assert CUSTOMER_PHONE not in req.content.decode()
+    # Twilio trial accounts reject inline TwiML, so the call names a URL Twilio fetches the menu from.
+    assert "Twiml" not in form
+    assert form["Url"] == f"{BASE_URL}/api/voice/menu/{conv['id']}" and form["Method"] == "POST"
 
-    twiml = form["Twiml"]
+    [event] = [e for e in db.list_timeline(conversation_id=conv["id"]) if e["type"] == "VOICE_CALL_PLACED"]
+    assert event["detail"] == {"call_sid": "CA0123456789abcdef", "language": "hi",
+                               "menu_date": "2026-12-23", "demo_routed": True}
+    assert CUSTOMER_PHONE not in str(event) and DEMO_TO not in str(event)
+
+    resp = await post_menu(conv["id"])
+    assert resp.status_code == 200 and resp.headers["content-type"].startswith("application/xml")
+    twiml = resp.text
     assert twiml.startswith('<?xml version="1.0" encoding="UTF-8"?><Response><Gather input="dtmf speech"')
     assert f'action="{BASE_URL}/api/voice/gather/{conv["id"]}?attempt=1"' in twiml
     assert 'language="hi-IN"' in twiml  # Hinglish customers hear Hindi
@@ -132,10 +142,25 @@ async def test_call_request_goes_to_twilio_with_demo_number_and_menu(voice_env):
                           f'<Redirect method="POST">{BASE_URL}/api/voice/gather/{conv["id"]}?attempt=1</Redirect>'
                           "</Response>")
 
-    [event] = [e for e in db.list_timeline(conversation_id=conv["id"]) if e["type"] == "VOICE_CALL_PLACED"]
-    assert event["detail"] == {"call_sid": "CA0123456789abcdef", "language": "hi",
-                               "menu_date": "2026-12-23", "demo_routed": True}
-    assert CUSTOMER_PHONE not in str(event) and DEMO_TO not in str(event)
+
+async def test_no_call_without_a_public_https_url(voice_env, monkeypatch):
+    twilio = FakeTwilio()
+    conv = make_conversation()
+    for url in ("", "http://localhost:8000", "https://localhost:8000", "http://ndr.example.com"):
+        monkeypatch.setattr(settings, "public_base_url", url)
+        assert await voice.place_call(conv["id"], transport=twilio.transport) == {
+            "placed": False, "reason": "no_public_url"}
+        assert voice.configured() is False
+    assert twilio.requests == []
+
+
+async def test_menu_endpoint_is_signed_and_silent_for_opted_out_customers(voice_env):
+    conv = make_conversation("en")
+    assert (await post_menu(conv["id"], signature="forged")).status_code == 403
+    assert (await post_menu("conv_missing")).status_code == 404
+    db.add_optout(CUSTOMER_PHONE, "DLVOTHER", conv["tenant"])  # STOP on another parcel after the call was placed
+    resp = await post_menu(conv["id"])
+    assert resp.status_code == 200 and "<Say" not in resp.text and "<Hangup/>" in resp.text
 
 
 @pytest.mark.parametrize(("language", "code", "snippet"), [
@@ -147,7 +172,7 @@ async def test_call_language_follows_conversation(voice_env, language, code, sni
     twilio = FakeTwilio()
     conv = make_conversation(language)
     await voice.place_call(conv, db.get_ndr(conv["ndr_id"]), transport=twilio.transport)
-    twiml = parse_qs(twilio.requests[0].content.decode())["Twiml"][0]
+    twiml = (await post_menu(conv["id"])).text
     assert f'language="{code}"' in twiml and snippet in twiml
 
 
@@ -202,6 +227,16 @@ async def post_gather(conversation_id: str, form: dict[str, str], *, attempt: in
     params = list(form.items())
     if signature is None:
         signature = voice_api.twilio_signature(BASE_URL + path, params, settings.twilio_auth_token)
+    async with _client() as client:
+        return await client.post(path, data=form, headers={"X-Twilio-Signature": signature})
+
+
+async def post_menu(conversation_id: str, *, signature: str | None = None) -> httpx.Response:
+    """Fetch the call menu the way Twilio does when the call connects (signed POST)."""
+    path = f"/api/voice/menu/{conversation_id}"
+    form = {"CallSid": "CA0123456789abcdef", "CallStatus": "in-progress"}
+    if signature is None:
+        signature = voice_api.twilio_signature(BASE_URL + path, list(form.items()), settings.twilio_auth_token)
     async with _client() as client:
         return await client.post(path, data=form, headers={"X-Twilio-Signature": signature})
 
@@ -363,11 +398,15 @@ async def test_retried_callback_books_exactly_once(fake_tms, add_ndr, voice_env,
 # The real application: router mounted, console call button, guards
 # ---------------------------------------------------------------------------
 
-def _signed_gather(api, conversation_id: str, form: dict[str, str], *, token: str = "twilio-secret"):
-    """POST a Twilio callback through the full app with a valid X-Twilio-Signature."""
-    path = f"/api/voice/gather/{conversation_id}?attempt=1"
+def _signed_post(api, path: str, form: dict[str, str], *, token: str = "twilio-secret"):
+    """POST a Twilio request through the full app with a valid X-Twilio-Signature."""
     signature = voice_api.twilio_signature(BASE_URL + path, list(form.items()), token)
     return api.post(path, data=form, headers={"X-Twilio-Signature": signature})
+
+
+def _signed_gather(api, conversation_id: str, form: dict[str, str], *, token: str = "twilio-secret"):
+    """POST a Twilio key-press callback through the full app with a valid X-Twilio-Signature."""
+    return _signed_post(api, f"/api/voice/gather/{conversation_id}?attempt=1", form, token=token)
 
 
 @pytest.fixture
@@ -439,7 +478,9 @@ def test_ops_call_endpoint_places_the_call_through_twilio(voice_app, add_ndr):
     assert resp.status_code == 200 and resp.json() == {"placed": True, "sid": "CA0123456789abcdef"}
     [req] = voice_app.twilio.requests
     form = {k: v[0] for k, v in parse_qs(req.content.decode()).items()}
-    assert form["To"] == DEMO_TO and "/api/voice/gather/" in form["Twiml"]
+    assert form["To"] == DEMO_TO and form["Url"].endswith(f"/api/voice/menu/{cid}")
+    menu = _signed_post(voice_app, f"/api/voice/menu/{cid}", {"CallSid": "CA1"})
+    assert menu.status_code == 200 and "/api/voice/gather/" in menu.text and 'language="ta-IN"' in menu.text
     kinds = [e["type"] for e in db.list_timeline(conversation_id=cid)]
     assert "VOICE_CALL_PLACED" in kinds and "HUMAN_ACTION" in kinds
 

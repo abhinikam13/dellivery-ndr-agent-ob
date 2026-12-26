@@ -219,11 +219,14 @@ Setup with a Twilio trial account:
    | `VOICE_DEMO_TO_NUMBER` | your verified phone, E.164 (`+91...`) |
    | `PUBLIC_BASE_URL` | the public **https** origin of this service, exactly as Twilio reaches it |
 
-4. `PUBLIC_BASE_URL` must be public and exact: Twilio posts the key press to
-   `{PUBLIC_BASE_URL}/api/voice/gather/{conversation_id}`, and the callback is
-   rejected (403) unless its `X-Twilio-Signature` matches that URL. Locally,
-   use a tunnel (for example `ngrok http 8000`) and set `PUBLIC_BASE_URL` to the
-   tunnel's https URL.
+4. `PUBLIC_BASE_URL` must be public and exact. When the call connects, Twilio
+   fetches the menu from `{PUBLIC_BASE_URL}/api/voice/menu/{conversation_id}`
+   and posts the key press to `{PUBLIC_BASE_URL}/api/voice/gather/{conversation_id}`.
+   Both are rejected (403) unless their `X-Twilio-Signature` matches that URL.
+   The menu is served by URL rather than sent inline because Twilio trial
+   accounts reject inline TwiML. Without a public https URL the app refuses to
+   dial and says why. Locally, use a tunnel (for example `ngrok http 8000`) and
+   set `PUBLIC_BASE_URL` to the tunnel's https URL.
 5. Open a conversation in the console and press **Call customer**.
 
 Without these variables nothing is dialled: the console hides the button and

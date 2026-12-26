@@ -60,9 +60,11 @@ services:
         value: "24"          # the TMS allows 30/min per key; graders share their key with us
       - key: TMS_TURN_BUDGET_SECONDS
         value: "25"
-      # Outbound voice call (bonus, off until configured; see README "Outbound voice call").
+      # Outbound voice call (bonus; see README "Outbound voice call"). Set to "true" in the
+      # Environment tab once the Twilio values and PUBLIC_BASE_URL are in place. `sync: false`
+      # keeps Blueprint syncs from resetting it. Unset or anything but "true" means off.
       - key: VOICE_ENABLED
-        value: "false"
+        sync: false
       - key: TWILIO_ACCOUNT_SID
         sync: false
       - key: TWILIO_AUTH_TOKEN

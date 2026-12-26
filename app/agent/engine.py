@@ -19,8 +19,9 @@ ops; driven by `scheduler_tick`).
 
 `slots` (JSON on the conversation row) carries the pending intent and what has
 been collected so far: ``intent`` (reattempt | address_update | prepaid | rto),
-``date`` (ISO), ``slot``, ``line1``, ``landmark``, ``pincode``,
-``rejected_pincodes``, ``rto_reason``, ``expecting`` and the counters
+``date`` (ISO), ``slot``, ``line1``, ``landmark``, ``pincode``, ``city`` (only when the
+customer names a city other than the NDR's), ``pending_reattempt`` (a day given with an address
+change, read back after the address is written), ``rejected_pincodes``, ``rto_reason``, ``expecting`` and the counters
 ``redirects``, ``discount_requests``, ``unknown_count`` and ``landmark_refusals``.
 
 Messages for one conversation are serialised with an `asyncio.Lock` per
@@ -42,7 +43,9 @@ from app.agent import dates, templates
 from app.agent.guard import PromiseBlocked, find_promise
 from app.agent.language import detect_language
 from app.agent.llm import llm_parse
-from app.agent.nlu import ParseContext, Parsed, parse
+from app.agent.pincodes import city_for_pincode
+from app.agent.nlu import (ParseContext, Parsed, canonical_city, has_house_number, house_number_span, is_unit_only,
+                           parse)
 from app.brands import BrandConfig, get_brand_config
 from app.config import settings
 from app.tms.client import TMSError, deadline_scope, get_client
@@ -90,15 +93,13 @@ _OUTCOME_OF_ACTION = {"reattempt": "reattempt", "address": "address_update", "pa
 _ACTION_ALIASES = {"address_update": "address", "prepaid": "payment_mode"}
 
 # Template fields that echo the customer's own words (read-backs); see `_send_bot`.
-_ECHOED_FIELDS = ("line1", "landmark", "name", "brand")
+_ECHOED_FIELDS = ("line1", "landmark", "city", "name", "brand")
 
 MAX_UNKNOWN = 3              # consecutive messages we fail to understand before handing to ops
 LOW_CONFIDENCE = 0.6         # below this the rules' parse is double-checked by the LLM
 REATTEMPT_NOTE = "Customer confirmed via chat"
 
 _PINCODE_RE = re.compile(r"[1-9][0-9]{5}")
-# A house/flat/door number: any digit (the parser turns Devanagari and Tamil digits into ASCII).
-_HOUSE_NUMBER_RE = re.compile(r"\d")
 # "I never ordered this" / "maine order hi nahi kiya" / "मैंने ऑर्डर नहीं किया" / "ஆர்டர் செய்யவில்லை"
 _NOT_ORDERED_RE = re.compile(
     r"(?:never|didn[’']?t|did not|not)\s+order|order\s+(?:hi\s+)?nahi|ऑर्डर\s*(?:ही\s*)?नहीं|ஆர்டர்\s*செய்யவில்லை",
@@ -761,12 +762,31 @@ async def _respond(turn: _Turn) -> None:
         slots["intent"] = None  # a new request after the earlier one was written
 
     pending = slots.get("intent")
+    if pending == "address_update" and conv["state"] in (COLLECTING, CONFIRMING):
+        if (parsed.keep_address and not _address_given(parsed)
+                and parsed.intent in ("want_delivery", "reattempt") and not parsed.affirmed):
+            # "Naya address nahi chahiye": drop the address change (nothing was written) and book a day instead.
+            pending_day = _pending_day(turn, parsed)
+            _drop_address(turn)
+            await _collect(turn, "reattempt", pending_day)
+            return
+        if _day_only(parsed) and "reattempt" in turn.brand.allowed_actions:
+            # A delivery day while the address is being collected or read back: the address comes first, the
+            # day is kept and read back on its own right after the address is written.
+            if conv["state"] == CONFIRMING and parsed.affirmed:
+                _note_pending_reattempt(turn, parsed, quiet=True)  # "Haan, aur kal shaam bhej dena"
+                await _execute(turn)
+            else:
+                await _advance_address(turn, parsed)
+            return
     if conv["state"] == CONFIRMING and pending and not _has_new_fields(turn, parsed):
         # A plain yes, or a yes that restates exactly what was read back ("Yes, tomorrow evening is perfect").
         if intent == "affirm" or (parsed.affirmed and _PENDING_OF_INTENT.get(intent) == pending):
             await _execute(turn)
             return
-        if intent == "deny":
+        # "Change the address" / "wrong address" at the address read-back is not a yes: ask what to change,
+        # keeping what was collected ("address change kar do" is a yes; the parser reads "kar do" as one).
+        if intent == "deny" or (pending == "address_update" and _address_request_only(parsed)):
             turn.say("ask_what_change")
             turn.set_state(COLLECTING)
             return
@@ -886,6 +906,9 @@ def _target_intent(turn: _Turn, parsed: Parsed) -> str | None:
     pending = turn.slots.get("intent")
     has_date = parsed.day_offset is not None or parsed.weekday is not None or parsed.slot is not None
     has_address = any(getattr(parsed, f) for f in _ADDRESS_FIELDS)
+    if parsed.keep_address and not has_address and parsed.intent in ("want_delivery", "reattempt"):
+        # "I don't want to change the address": carry on with what is pending, else a new delivery day.
+        return pending if pending in ("reattempt", "prepaid", "rto") else "reattempt"
     if parsed.intent in _PENDING_OF_INTENT:
         return _PENDING_OF_INTENT[parsed.intent]
     if parsed.intent == "want_delivery":
@@ -930,9 +953,93 @@ def _carries_change(turn: _Turn, parsed: Parsed) -> bool:
         return ((parsed.slot is not None and parsed.slot != detail.get("slot"))
                 or (new_date is not None and new_date.isoformat() != detail.get("date")))
     if target == "address_update":
+        if _address_request_only(parsed):
+            return True  # "I want to change the address" again: collect a new one
         return any(getattr(parsed, f) is not None and getattr(parsed, f).strip() != (detail.get(f) or "")
                    for f in _ADDRESS_FIELDS)
     return False
+
+
+def _address_request_only(parsed: Parsed) -> bool:
+    """An address change asked for without any address yet ("address change krdo", "I moved")."""
+    return parsed.intent == "address_update" and not any(getattr(parsed, f) for f in _ADDRESS_FIELDS)
+
+
+def _address_given(parsed: Parsed) -> bool:
+    return any(getattr(parsed, f) for f in _ADDRESS_FIELDS)
+
+
+def _day_only(parsed: Parsed) -> bool:
+    """A delivery day and/or slot with no address in it ("kal shaam", "Monday evening")."""
+    has_day = parsed.day_offset is not None or parsed.weekday is not None or parsed.slot is not None
+    return has_day and not _address_given(parsed) and parsed.intent in ("reattempt", "want_delivery")
+
+
+def _note_pending_reattempt(turn: _Turn, parsed: Parsed, *, quiet: bool = False) -> None:
+    """Keep a delivery day given with (or during) an address change, to read it back after the address write.
+
+    Stored as ``slots.pending_reattempt`` = ``{"date": ISO, "slot": ...}`` (the day as asked, even a
+    Sunday: it is checked when it is read back). The customer is told once that the time was noted.
+    """
+    if "reattempt" not in turn.brand.allowed_actions:
+        return
+    asked = _parsed_date(parsed)
+    if asked is None and parsed.slot is None:
+        return
+    before = dict(turn.slots.get("pending_reattempt") or {})
+    after = dict(before)
+    if asked is not None:
+        after["date"] = asked.isoformat()
+    if parsed.slot is not None:
+        after["slot"] = parsed.slot
+    if after == before:
+        return
+    turn.slots["pending_reattempt"] = after
+    turn.event("REATTEMPT_NOTED", dict(after))
+    if not quiet:
+        _say_reattempt_noted(turn)
+
+
+def _say_reattempt_noted(turn: _Turn) -> None:
+    """Tell the customer the day they gave with the address was kept, checking it right away.
+
+    A Sunday is swapped for the nearest bookable day now (and said so), so the read-back after the
+    address write simply confirms that day. A day outside the window is not claimed as noted: the
+    customer is told they'll be asked for a day once the address is saved.
+    """
+    pend = turn.slots.get("pending_reattempt") or {}
+    lang = turn.lang
+    slot = _slot_text(pend["slot"], lang) if pend.get("slot") else ""
+    asked = date.fromisoformat(pend["date"]) if pend.get("date") else None
+    problem = dates.check(asked) if asked is not None else None
+    if problem is None:
+        turn.say("reattempt_noted", date=dates.format_date(asked, lang) if asked else "", slot=slot)
+        return
+    proposal = _nearest_bookable(asked) if problem == "sunday" else None
+    if proposal is not None:
+        pend["date"], pend["asked"] = proposal.isoformat(), asked.isoformat()
+        turn.say("reattempt_noted_sunday", asked=dates.format_date(asked, lang).split(", ", 1)[-1],
+                 date=dates.format_date(proposal, lang), slot=slot)
+        return
+    turn.say("reattempt_noted_unavailable", options=turn.options())
+
+
+def _pending_day(turn: _Turn, parsed: Parsed) -> Parsed:
+    """`parsed` with the noted delivery day filled in where the message itself names none."""
+    pend = turn.slots.get("pending_reattempt") or {}
+    offset, weekday = parsed.day_offset, parsed.weekday
+    if offset is None and weekday is None and pend.get("date"):
+        offset = (date.fromisoformat(pend["date"]) - dates.ist_today()).days
+    return replace(parsed, day_offset=offset, weekday=weekday if offset == parsed.day_offset else None,
+                   slot=parsed.slot or pend.get("slot"))
+
+
+def _drop_address(turn: _Turn) -> None:
+    """Forget an address change that was never written (the customer keeps the address on file)."""
+    for field in (*_ADDRESS_FIELDS, "city", "city_named", "write_pending", "write_retries", "pending_reattempt"):
+        turn.slots.pop(field, None)
+    turn.slots["intent"] = None
+    turn.event("ADDRESS_CHANGE_DROPPED", {})
 
 
 async def _without_target(turn: _Turn, parsed: Parsed) -> None:
@@ -1014,6 +1121,22 @@ async def _collect(turn: _Turn, target: str, parsed: Parsed) -> None:
     if turn.outcome == "rto" and turn.status == "resolved" and target != "rto":
         turn.say("already_rto", ops_contact=turn.ops_contact)  # never book anything after a return
         return
+    if (target == "address_update" and _address_request_only(parsed)
+            and all(turn.slots.get(f) for f in _ADDRESS_FIELDS)):
+        # A complete address is on hand (written, or kept after "what would you like to change?") and the
+        # customer asks to change it: start from an empty address (nothing is written before the new yes).
+        for field in (*_ADDRESS_FIELDS, "city", "city_named"):
+            turn.slots.pop(field, None)
+        turn.slots.pop("write_pending", None)
+        turn.slots.pop("write_retries", None)
+    if (target == "address_update" and turn.slots.get("intent") == "reattempt"
+            and "reattempt" in turn.brand.allowed_actions and (turn.slots.get("date") or turn.slots.get("slot"))
+            and not turn.slots.get("pending_reattempt")):
+        # A day was being booked (not yet confirmed) when the address change came up: the address goes first,
+        # and the day is read back again after the address is written (never booked without its own yes).
+        # The customer has just seen that day read back, so it is kept without another message.
+        turn.slots["pending_reattempt"] = {k: turn.slots[k] for k in ("date", "slot") if turn.slots.get(k)}
+        turn.event("REATTEMPT_NOTED", dict(turn.slots["pending_reattempt"]))
     turn.slots["intent"] = target
     await _advance(turn, target, parsed)
 
@@ -1087,15 +1210,32 @@ def _advance_reattempt(turn: _Turn, parsed: Parsed) -> None:
 
 
 async def _advance_address(turn: _Turn, parsed: Parsed) -> None:
-    """Merge line1/landmark/pincode, validate the pincode, ask for what is missing or confirm."""
+    """Merge line1/landmark/pincode/city, validate the pincode, ask for what is missing or confirm.
+
+    A delivery day in the same message is kept for after the address (`_note_pending_reattempt`).
+    """
     s = turn.slots
-    for field in ("line1", "landmark"):
-        value = getattr(parsed, field)
-        if value is not None and value.strip():
-            value = value.strip()
-            if field == "line1" and turn.conv["state"] != CONFIRMING:
-                value = _merge_line1(s.get("line1"), value)
-            s[field] = value
+    _note_pending_reattempt(turn, parsed)
+    # Once a whole address was collected (and read back), a new line corrects it; before that, a line is
+    # one more piece of the address ("7th cross rd hoodi", then "house no 42").
+    correcting = turn.conv["state"] == CONFIRMING or (all(s.get(f) for f in _ADDRESS_FIELDS)
+                                                       and has_house_number(s.get("line1")))
+    if parsed.line1 is not None and parsed.line1.strip():
+        s["line1"] = _merge_line1(s.get("line1"), parsed.line1.strip(), correcting=correcting)
+    if parsed.landmark is not None and parsed.landmark.strip():
+        s["landmark"] = parsed.landmark.strip()
+    if parsed.city is None and has_house_number(parsed.line1) and not is_unit_only(parsed.line1):
+        # a fresh full address line without a city: back to the NDR's city (or the new pincode's)
+        s.pop("city", None)
+        s.pop("city_named", None)
+    if parsed.city:
+        # The NDR's city is used unless the customer names another one, which is then read back.
+        s["city_named"] = True
+        city = canonical_city(parsed.city)
+        if city and city != canonical_city((turn.ndr.get("address") or {}).get("city")):
+            s["city"] = city
+        else:
+            s.pop("city", None)
     if parsed.pincode is not None:
         pin = _clean_pincode(parsed.pincode)
         if pin != s.get("pincode") and not await _pincode_ok(turn, pin):
@@ -1104,36 +1244,76 @@ async def _advance_address(turn: _Turn, parsed: Parsed) -> None:
             return
         s["pincode"] = pin
     missing = [f for f in _ADDRESS_FIELDS if not s.get(f)]
-    if s.get("line1") and not _HOUSE_NUMBER_RE.search(s["line1"]):
-        missing.insert(0, "line1")  # "Green Park Extension" alone: the courier needs the house/flat number
     if len(missing) == len(_ADDRESS_FIELDS):
         turn.say("ask_address")
         turn.set_state(COLLECTING, "address")
+    elif s.get("line1") and not has_house_number(s["line1"]):
+        # "7th cross rd hoodi" alone: the courier needs the house/flat number (asked with whatever else is missing).
+        others = "".join(f"_{f}" for f in ("landmark", "pincode") if f in missing)
+        turn.say(f"ask_house_number{others}", line1=s["line1"])
+        turn.set_state(COLLECTING, "line1")
     elif missing:
         turn.say(f"ask_{missing[0]}")
         turn.set_state(COLLECTING, missing[0])
     else:
+        if not s.get("city_named"):
+            # No city given: if the new pincode belongs to another city than the NDR's (a Bengaluru pincode
+            # on a Mumbai NDR), write that city and show it in the read-back so the customer can check it.
+            pin_city = city_for_pincode(s["pincode"])
+            if pin_city and pin_city != canonical_city((turn.ndr.get("address") or {}).get("city")):
+                s["city"] = pin_city
+            else:
+                s.pop("city", None)
         _request_confirmation(turn, "confirm_address",
-                              {"line1": s["line1"], "landmark": s["landmark"], "pincode": s["pincode"]},
-                              {"pincode": s["pincode"]})
+                              {"line1": s["line1"], "landmark": s["landmark"], "pincode": s["pincode"],
+                               "city": s.get("city") or ""},
+                              {"pincode": s["pincode"], **({"city": s["city"]} if s.get("city") else {})})
 
 
-def _merge_line1(old: str | None, new: str) -> str:
-    """Combine an address line sent in pieces ("Flat 12, Rose Apartments" then "Baner Road").
+def _join_pieces(*pieces: str) -> str:
+    """Join address pieces in order, dropping a comma part that another part already contains.
 
-    A line with a house number replaces an earlier one that also had a number (a fresh address);
-    otherwise the pieces are joined, house number first, unless one already contains the other.
+    "house no 42, 7th cross rd" + "7th cross rd hoodi" -> "house no 42, 7th cross rd hoodi".
     """
-    if not old or old.lower() in new.lower():
+    parts = [p.strip() for piece in pieces for p in piece.split(",") if p.strip()]
+    kept: list[str] = []
+    for part in parts:
+        low = part.lower()
+        inside = re.compile(rf"(?<!\w){re.escape(low)}(?!\w)")
+        if any(low == other.lower() for other in kept):
+            continue
+        if any(low != other.lower() and inside.search(other.lower()) for other in parts):
+            continue
+        kept.append(part)
+    return ", ".join(kept)
+
+
+def _merge_line1(old: str | None, new: str, *, correcting: bool = False) -> str:
+    """Combine the address line collected so far with a new one, without losing a piece.
+
+    While collecting, the pieces add up, house number first ("7th cross rd hoodi" then "house no 42" ->
+    "house no 42, 7th cross rd hoodi"; "Flat 12, Rose Apartments" then "Baner Road" -> appended). A new
+    line with its own house number and street replaces one that already had a number (a fresh address).
+    When correcting a complete address (at or after the read-back): a full line replaces it ("no, it is
+    Flat 9, Lake View Apartments"), a bare number replaces just the number ("house no 43"), and a street
+    without a number keeps the house number ("no, 8th cross" -> "house no 42, 8th cross").
+    """
+    if not old:
+        return new
+    if old.lower() in new.lower():
         return new
     if new.lower() in old.lower():
         return old
-    old_num, new_num = bool(_HOUSE_NUMBER_RE.search(old)), bool(_HOUSE_NUMBER_RE.search(new))
-    if new_num and not old_num:
-        return f"{new}, {old}"
-    if old_num and not new_num:
-        return f"{old}, {new}"
-    return new
+    old_unit = house_number_span(old)
+    if is_unit_only(new):
+        if old_unit is None:
+            return _join_pieces(new, old)
+        return _join_pieces(old[:old_unit[0]] + new + old[old_unit[1]:])
+    if has_house_number(new):
+        return new if (old_unit is not None or correcting) else _join_pieces(new, old)
+    if correcting and old_unit is not None:
+        return _join_pieces(old[old_unit[0]:old_unit[1]], new)
+    return _join_pieces(old, new)
 
 
 async def _pincode_ok(turn: _Turn, pin: str) -> bool:
@@ -1172,7 +1352,7 @@ def _write_request(turn: _Turn, intent: str) -> dict:
         return {"date": s["date"], "slot": s["slot"], "note": REATTEMPT_NOTE}
     if intent == "address_update":
         return {"line1": s["line1"], "landmark": s["landmark"],
-                "city": (turn.ndr.get("address") or {}).get("city", ""), "pincode": s["pincode"]}
+                "city": s.get("city") or (turn.ndr.get("address") or {}).get("city", ""), "pincode": s["pincode"]}
     if intent == "prepaid":
         return {"mode": "prepaid"}
     return {"reason": s.get("rto_reason") or "customer_refused"}
@@ -1194,6 +1374,7 @@ async def _execute(turn: _Turn, *, background: bool = False) -> None:
     payload = _write_request(turn, intent)
     result = await _perform(turn.conv, turn.api_key, _WRITE_ACTION[intent], payload, "bot")
     if result.ok:
+        earlier = (turn.outcome, turn.outcome_detail)
         detail = dict(payload)
         if intent == "prepaid":
             detail["payment_link"] = (result.response or {}).get("payment_link")
@@ -1204,6 +1385,8 @@ async def _execute(turn: _Turn, *, background: bool = False) -> None:
         turn.set_state(DONE)
         turn.say(_DONE_TEMPLATE[intent], **_done_kwargs(intent, detail, turn.lang))
         turn.event("CONVERSATION_CLOSED", {"status": "resolved", "reason": intent})
+        if intent == "address_update":
+            _continue_reattempt(turn, *earlier)
     elif result.status == "rejected":
         s.pop("write_pending", None)
         _on_rejected(turn, result)
@@ -1212,6 +1395,41 @@ async def _execute(turn: _Turn, *, background: bool = False) -> None:
     else:
         s.pop("write_pending", None)
         _on_write_failed(turn)
+
+
+def _continue_reattempt(turn: _Turn, earlier_outcome: str | None, earlier_detail: dict) -> None:
+    """After the address was written: read back the delivery day the customer gave with it.
+
+    The day/slot noted in ``slots.pending_reattempt`` gets its own read-back (a Sunday is moved to the
+    next bookable day and said so, a day outside the window asks for another day); nothing is written
+    before the customer's own yes. Skipped when exactly that day is already booked.
+    """
+    s = turn.slots
+    pend = s.pop("pending_reattempt", None)
+    if not pend or "reattempt" not in turn.brand.allowed_actions:
+        return
+    if (earlier_outcome == "reattempt" and earlier_detail.get("date") == pend.get("date")
+            and earlier_detail.get("slot") == pend.get("slot")):
+        return
+    lang = turn.lang
+    asked = date.fromisoformat(pend["date"]) if pend.get("date") else None
+    slot = pend.get("slot")
+    s["intent"], s["date"], s["slot"] = "reattempt", None, slot
+    turn.event("REATTEMPT_RESUMED", dict(pend))
+    if asked is not None and slot:
+        problem = dates.check(asked)
+        proposal = asked if problem is None else (_nearest_bookable(asked) if problem == "sunday" else None)
+        if proposal is not None:
+            s["date"] = proposal.isoformat()
+            kw = {"date": dates.format_date(proposal, lang), "slot": _slot_text(slot, lang)}
+            if problem is None:
+                _request_confirmation(turn, "confirm_reattempt_next", kw, {"date": s["date"], "slot": slot})
+            else:
+                _request_confirmation(turn, "confirm_reattempt_sunday", {**kw, "asked": dates.format_date(asked, lang).split(", ", 1)[-1]},
+                                      {"date": s["date"], "slot": slot, "asked": pend["date"]})
+            return
+    offset = (asked - dates.ist_today()).days if asked is not None else None
+    _advance_reattempt(turn, Parsed("reattempt", lang, day_offset=offset, slot=slot))
 
 
 def _on_rejected(turn: _Turn, result: WritebackResult) -> None:

@@ -286,7 +286,7 @@ _TEMPLATES: dict[str, dict[str, _Text]] = {
     "date_sunday": {
         "en": "Sorry, we don't deliver on Sundays[[ ({date})]].[[ The nearest day we can come is {proposal}.]]",
         "hi": "माफ़ कीजिए, रविवार[[ ({date})]] को डिलीवरी नहीं होती।[[ हम सबसे पहले {proposal} को आ सकते हैं।]]",
-        "hinglish": "Sorry, Sunday[[ ({date})]] ko delivery nahi hoti.[[ Sabse paas ka din {proposal} hai.]]",
+        "hinglish": "Sorry, Ravivar[[ ({date})]] ko delivery nahi hoti.[[ Sabse paas ka din {proposal} hai.]]",
         "ta": "மன்னிக்கவும், ஞாயிற்றுக்கிழமை[[ ({date})]] டெலிவரி இல்லை.[[ அருகில் உள்ள நாள் {proposal}.]]",
     },
     "date_out_of_window": {
@@ -294,7 +294,7 @@ _TEMPLATES: dict[str, dict[str, _Text]] = {
         "a day[[: {options}]].",
         "hi": "माफ़ कीजिए, दोबारा डिलीवरी केवल अगले 3 दिनों में (रविवार छोड़कर) हो सकती है। कृपया कोई "
         "दिन चुनें[[: {options}]]।",
-        "hinglish": "Sorry, dobara delivery sirf agle 3 din mein (Sunday chhodkar) ho sakti hai. Please "
+        "hinglish": "Sorry, dobara delivery sirf agle 3 din mein (Ravivar chhodkar) ho sakti hai. Please "
         "koi din chuniye[[: {options}]].",
         "ta": "மன்னிக்கவும், அடுத்த 3 நாட்களுக்குள் மட்டுமே (ஞாயிறு தவிர) மீண்டும் டெலிவரி செய்ய "
         "முடியும். ஒரு நாளைத் தேர்வு செய்யுங்கள்[[: {options}]].",
@@ -335,7 +335,7 @@ _TEMPLATES: dict[str, dict[str, _Text]] = {
     "ask_landmark": {
         "en": "Thanks! What's a well-known landmark near your address, e.g. a shop, ATM or temple?",
         "hi": "धन्यवाद! आपके पते के पास कोई जानी-मानी जगह (लैंडमार्क) बताइए, जैसे कोई दुकान, ATM या मंदिर।",
-        "hinglish": "Thank you! Aapke address ke paas koi landmark bataiye, jaise koi dukaan, ATM ya mandir.",
+        "hinglish": "Shukriya! Aapke address ke paas koi landmark bataiye, jaise koi dukaan, ATM ya mandir.",
         "ta": "நன்றி! உங்கள் முகவரிக்கு அருகில் உள்ள ஒரு லேண்ட்மார்க் சொல்லுங்கள், உதா: கடை, ATM "
         "அல்லது கோயில்.",
     },
@@ -374,14 +374,99 @@ _TEMPLATES: dict[str, dict[str, _Text]] = {
         "ta": "மன்னிக்கவும், பின்கோடு[[ {pincode}]] பகுதிக்கு தற்போது எங்கள் டெலிவரி இல்லை. சரியான "
         "6 இலக்க பின்கோடை அனுப்புங்கள், அல்லது பார்சலைத் திருப்பி அனுப்ப 'ரிட்டர்ன்' என்று அனுப்புங்கள்.",
     },
+    # The house/flat number is missing from the street the customer sent ("7th cross rd hoodi"); the
+    # variants also ask for the landmark and/or pincode when those are missing too.
+    "ask_house_number": {
+        "en": "Got it[[: {line1}]]. What's the house/flat number?",
+        "hi": "ठीक है[[: {line1}]]। मकान/फ्लैट नंबर क्या है?",
+        "hinglish": "Theek hai[[: {line1}]]. Ghar/flat number kya hai?",
+        "ta": "சரி[[: {line1}]]. வீடு/ஃப்ளாட் எண் என்ன?",
+    },
+    "ask_house_number_landmark": {
+        "en": "Got it[[: {line1}]]. Please send the house/flat number and a well-known landmark nearby, e.g. a "
+        "shop, ATM or temple.",
+        "hi": "ठीक है[[: {line1}]]। कृपया मकान/फ्लैट नंबर और पास का कोई लैंडमार्क (जैसे दुकान, ATM या मंदिर) भेजें।",
+        "hinglish": "Theek hai[[: {line1}]]. Please ghar/flat number aur paas ka koi landmark (jaise dukaan, ATM ya "
+        "mandir) bhejiye.",
+        "ta": "சரி[[: {line1}]]. வீடு/ஃப்ளாட் எண்ணையும் அருகிலுள்ள ஒரு லேண்ட்மார்க்கையும் (உதா: கடை, ATM அல்லது "
+        "கோயில்) அனுப்புங்கள்.",
+    },
+    "ask_house_number_pincode": {
+        "en": "Got it[[: {line1}]]. Please send the house/flat number and the 6-digit pincode.",
+        "hi": "ठीक है[[: {line1}]]। कृपया मकान/फ्लैट नंबर और 6 अंकों का पिनकोड भेजें।",
+        "hinglish": "Theek hai[[: {line1}]]. Please ghar/flat number aur 6 digit ka pincode bhejiye.",
+        "ta": "சரி[[: {line1}]]. வீடு/ஃப்ளாட் எண்ணையும் 6 இலக்க பின்கோடையும் அனுப்புங்கள்.",
+    },
+    "ask_house_number_landmark_pincode": {
+        "en": "Got it[[: {line1}]]. Please send the house/flat number, a nearby landmark (e.g. a shop, ATM or "
+        "temple) and the 6-digit pincode.",
+        "hi": "ठीक है[[: {line1}]]। कृपया मकान/फ्लैट नंबर, पास का कोई लैंडमार्क (जैसे दुकान, ATM या मंदिर) और "
+        "6 अंकों का पिनकोड भेजें।",
+        "hinglish": "Theek hai[[: {line1}]]. Please ghar/flat number, paas ka koi landmark (jaise dukaan, ATM ya "
+        "mandir) aur 6 digit ka pincode bhejiye.",
+        "ta": "சரி[[: {line1}]]. வீடு/ஃப்ளாட் எண், அருகிலுள்ள ஒரு லேண்ட்மார்க் (உதா: கடை, ATM அல்லது கோயில்), "
+        "6 இலக்க பின்கோடு ஆகியவற்றை அனுப்புங்கள்.",
+    },
+    # A delivery day came with an address change: it is kept and read back once the address is saved.
+    "reattempt_noted": {
+        "en": "Noted: delivery[[ on {date}]][[, {slot}]]. Let's update the address first; I'll confirm the "
+        "delivery time right after that.",
+        "hi": "डिलीवरी का समय नोट कर लिया है:[[ {date}]][[, {slot}]]। पहले पता अपडेट कर लेते हैं, उसके तुरंत बाद "
+        "डिलीवरी का समय पक्का करेंगे।",
+        "hinglish": "Delivery ka time note kar liya hai:[[ {date}]][[, {slot}]]. Pehle address update kar lete "
+        "hain, uske turant baad delivery ka time confirm karenge.",
+        "ta": "டெலிவரி நேரத்தைக் குறித்துக்கொண்டோம்:[[ {date}]][[, {slot}]]. முதலில் முகவரியை அப்டேட் "
+        "செய்வோம், அதன் பிறகு உடனே டெலிவரி நேரத்தை உறுதி செய்வோம்.",
+    },
+    # The day that came with the address change is a Sunday: say so now and note the next bookable day.
+    "reattempt_noted_sunday": {
+        "en": "We don't deliver on Sundays[[ ({asked})]], so I've noted the nearest day instead:[[ {date}]]"
+        "[[, {slot}]]. Let's update the address first; I'll confirm the delivery time right after that.",
+        "hi": "रविवार[[ ({asked})]] को डिलीवरी नहीं होती, इसलिए सबसे पास का दिन नोट कर लिया है:[[ {date}]]"
+        "[[, {slot}]]। पहले पता अपडेट कर लेते हैं, उसके तुरंत बाद डिलीवरी का समय पक्का करेंगे।",
+        "hinglish": "Ravivar[[ ({asked})]] ko delivery nahi hoti, isliye sabse paas ka din note kar liya hai:"
+        "[[ {date}]][[, {slot}]]. Pehle address update kar lete hain, uske turant baad delivery ka time "
+        "confirm karenge.",
+        "ta": "ஞாயிற்றுக்கிழமை[[ ({asked})]] டெலிவரி இல்லை, அதனால் அருகில் உள்ள நாளைக் குறித்துக்கொண்டோம்:"
+        "[[ {date}]][[, {slot}]]. முதலில் முகவரியை அப்டேட் செய்வோம், அதன் பிறகு உடனே டெலிவரி நேரத்தை "
+        "உறுதி செய்வோம்.",
+    },
+    # The day that came with the address change can't be booked (past or beyond the window).
+    "reattempt_noted_unavailable": {
+        "en": "We can only re-deliver within the next 3 days, excluding Sundays[[ ({options})]], so I'll ask you "
+        "to pick a day right after we update the address.",
+        "hi": "दोबारा डिलीवरी केवल अगले 3 दिनों में (रविवार छोड़कर)[[ ({options})]] हो सकती है, इसलिए पता अपडेट "
+        "होते ही आपसे दिन पूछेंगे।",
+        "hinglish": "Dobara delivery sirf agle 3 din mein (Ravivar chhodkar)[[ ({options})]] ho sakti hai, isliye "
+        "address update hote hi aapse din poochhenge.",
+        "ta": "அடுத்த 3 நாட்களுக்குள் மட்டுமே (ஞாயிறு தவிர)[[ ({options})]] மீண்டும் டெலிவரி செய்ய முடியும். "
+        "முகவரியை அப்டேட் செய்தவுடன் ஒரு நாளைக் கேட்கிறோம்.",
+    },
+    # Right after the address was saved: the delivery day noted earlier, read back for its own yes.
+    "confirm_reattempt_next": {
+        "en": "Now the delivery: we'll schedule it for[[ {date}]][[, {slot}]]. " + _YES_NO["en"],
+        "hi": "अब डिलीवरी: इसे[[ {date}]][[, {slot}]] के लिए तय करें। " + _YES_NO["hi"],
+        "hinglish": "Ab delivery: ise[[ {date}]][[, {slot}]] ke liye schedule karein. " + _YES_NO["hinglish"],
+        "ta": "இப்போது டெலிவரி:[[ {date}]][[, {slot}]] அன்று திட்டமிடுகிறோம். " + _YES_NO["ta"],
+    },
+    "confirm_reattempt_sunday": {
+        "en": "Now the delivery: we don't deliver on Sunday[[, {asked}]]. Shall we come on[[ {date}]][[, {slot}]] "
+        "instead? Reply YES or NO.",
+        "hi": "अब डिलीवरी: रविवार[[, {asked}]] को डिलीवरी नहीं होती। क्या हम[[ {date}]][[, {slot}]] को आएँ? "
+        "'हाँ' या 'नहीं' में जवाब दें।",
+        "hinglish": "Ab delivery: Ravivar[[, {asked}]] ko delivery nahi hoti. Kya hum[[ {date}]][[, {slot}]] ko "
+        "aayein? 'Haan' ya 'Nahi' likhiye.",
+        "ta": "இப்போது டெலிவரி: ஞாயிற்றுக்கிழமை[[, {asked}]] டெலிவரி இல்லை. அதற்குப் பதிலாக[[ {date}]][[, {slot}]] "
+        "அன்று வரலாமா? 'ஆம்' அல்லது 'இல்லை' என்று பதில் அனுப்புங்கள்.",
+    },
     "confirm_address": {
-        "en": "Please check the address:\n[[{line1}\n]][[Landmark: {landmark}\n]][[Pincode: {pincode}\n]]"
-        + _YES_NO["en"],
-        "hi": "कृपया पता जाँच लें:\n[[{line1}\n]][[लैंडमार्क: {landmark}\n]][[पिनकोड: {pincode}\n]]"
+        "en": "Please check the address:\n[[{line1}\n]][[Landmark: {landmark}\n]][[City: {city}\n]]"
+        "[[Pincode: {pincode}\n]]" + _YES_NO["en"],
+        "hi": "कृपया पता जाँच लें:\n[[{line1}\n]][[लैंडमार्क: {landmark}\n]][[शहर: {city}\n]][[पिनकोड: {pincode}\n]]"
         + _YES_NO["hi"],
-        "hinglish": "Please address check kar lijiye:\n[[{line1}\n]][[Landmark: {landmark}\n]]"
+        "hinglish": "Please address check kar lijiye:\n[[{line1}\n]][[Landmark: {landmark}\n]][[City: {city}\n]]"
         "[[Pincode: {pincode}\n]]" + _YES_NO["hinglish"],
-        "ta": "முகவரியைச் சரிபார்க்கவும்:\n[[{line1}\n]][[லேண்ட்மார்க்: {landmark}\n]]"
+        "ta": "முகவரியைச் சரிபார்க்கவும்:\n[[{line1}\n]][[லேண்ட்மார்க்: {landmark}\n]][[நகரம்: {city}\n]]"
         "[[பின்கோடு: {pincode}\n]]" + _YES_NO["ta"],
     },
     "done_address": {
@@ -448,7 +533,7 @@ _TEMPLATES: dict[str, dict[str, _Text]] = {
     "done_rto": {
         "en": "Done. The parcel will be returned to the seller. Thank you for letting us know.",
         "hi": "हो गया। पार्सल सेलर को वापस भेज दिया जाएगा। बताने के लिए धन्यवाद।",
-        "hinglish": "Ho gaya. Parcel seller ko wapas bhej diya jayega. Batane ke liye thank you.",
+        "hinglish": "Ho gaya. Parcel seller ko wapas bhej diya jayega. Batane ke liye shukriya.",
         "ta": "முடிந்தது. பார்சல் விற்பனையாளருக்குத் திருப்பி அனுப்பப்படும். தெரிவித்ததற்கு நன்றி.",
     },
     "keep_or_return": {
@@ -621,7 +706,7 @@ _TEMPLATES: dict[str, dict[str, _Text]] = {
         "hi": "बताने के लिए धन्यवाद। हमारे सिस्टम में यह ऑर्डर अभी भी कैश ऑन डिलीवरी[[ ({amount})]] दिख रहा है, "
         "इसलिए हमने अपनी टीम से आपका भुगतान जाँचने को कहा है। वे जल्द आपसे संपर्क करेंगे।[[ आप "
         "{ops_contact} पर कॉल भी कर सकते हैं।]] तब तक आप डिलीवरी का दिन और समय बता सकते हैं।",
-        "hinglish": "Batane ke liye thank you. Hamare system mein ye order abhi bhi cash on delivery"
+        "hinglish": "Batane ke liye shukriya. Hamare system mein ye order abhi bhi cash on delivery"
         "[[ ({amount})]] dikh raha hai, isliye humne team ko aapka payment check karne ko kaha hai. Woh "
         "jaldi aapse contact karenge.[[ Aap {ops_contact} par call bhi kar sakte hain.]] Tab tak aap "
         "delivery ka din aur time bata sakte hain.",

@@ -7,7 +7,8 @@ from pathlib import Path
 
 import pytest
 
-from app.agent.nlu import ParseContext, Parsed, is_opt_out, parse
+from app.agent.nlu import (ParseContext, Parsed, canonical_city, has_house_number, house_number_span, is_opt_out,
+                           is_unit_only, parse)
 
 DATA = Path(__file__).resolve().parent.parent / "data" / "sample_conversations.jsonl"
 BUSINESS = {"reattempt", "address_update", "prepaid", "refuse_rto"}
@@ -604,9 +605,10 @@ def test_landmark_after_a_leading_ok():
     assert (p.intent, p.landmark) == ("address_update", "petrol pump")
 
 
-def test_tanglish_in_a_tamil_conversation_keeps_tamil_replies():
+def test_tanglish_gets_tamil_replies_in_any_conversation():
     assert parse("naalai maalai vaanga", ctx(lang="ta")).language == "ta"
-    assert parse("naalai maalai vaanga please", ctx(lang="en")).language == "en"
+    # unambiguous Tamil words switch to Tamil even when the conversation opened in English
+    assert parse("naalai maalai vaanga please", ctx(lang="en")).language == "ta"
 
 
 
@@ -635,3 +637,304 @@ def test_withdrawn_discount_and_discount_with_fields(text, intent):
     assert p.intent == intent
     if "kal" in text or "tomorrow" in text or "Friday" in text:
         assert p.slot is not None  # the request's fields travel with a discount ask
+
+
+# ---------------------------------------------------------------------------
+# An address change asked for before any address is given
+# ---------------------------------------------------------------------------
+
+ADDRESS_CHANGE_REQUESTS = [
+    # English
+    "change my address", "I want to update the address", "wrong address", "address is different",
+    "deliver to a different address", "new address", "I moved", "please update my address",
+    "my address has changed", "can you deliver to a different address?", "how do I change my address?",
+    "I have shifted to a new house", "ship it to another address", "the address is wrong",
+    # Hinglish, with SMS spellings
+    "address change krdo", "address change kr do", "address change kar do", "addres chnge krna h",
+    "pata badalna hai", "address galat h", "naya address", "dusre address pe bhejo", "ghar shift kiya",
+    "address bhi change karna hai", "mujhe address change karwana hai", "pata change kr do",
+    "address sahi nahi hai", "mera address change ho gaya hai",
+    # Hindi
+    "पता बदलना है", "पता बदल दो", "नया पता", "पता गलत है", "दूसरे पते पर भेजो", "मुझे पता बदलवाना है",
+    # Tamil and Tanglish
+    "முகவரி மாற்ற வேண்டும்", "முகவரியை மாற்றுங்கள்", "புதிய முகவரி", "முகவரி தவறு",
+    "வேறு முகவரிக்கு அனுப்புங்கள்", "address maathanum", "veetu address maathunga", "veedu maathitom",
+]
+
+
+@pytest.mark.parametrize("reason", ["CUSTOMER_NOT_REACHABLE", "FUTURE_DELIVERY_REQUESTED", "COD_NOT_READY",
+                                    "CUSTOMER_REFUSED", "ADDRESS_ISSUE"])
+@pytest.mark.parametrize("text", ADDRESS_CHANGE_REQUESTS)
+def test_address_change_request_without_an_address(text, reason):
+    p = parse(text, ctx(reason, state="GREETED", lang="hi"))
+    assert p.intent == "address_update"
+    assert (p.line1, p.landmark, p.pincode) == (None, None, None)
+
+
+@pytest.mark.parametrize("state, pending, expecting", [
+    ("CONFIRMING", "reattempt", "confirmation"), ("DONE", None, None), ("CONFIRMING", "rto", "confirmation"),
+    ("CONFIRMING", "prepaid", "confirmation"), ("COLLECTING", "reattempt", "date"),
+    ("COLLECTING", "address_update", "landmark"), ("COLLECTING", "address_update", "line1"),
+])
+@pytest.mark.parametrize("text", ["address bhi change karna hai", "address change krdo", "I moved",
+                                  "पता बदल दो", "முகவரி மாற்ற வேண்டும்"])
+def test_address_change_request_mid_flow(text, state, pending, expecting):
+    p = parse(text, ctx(state=state, pending=pending, expecting=expecting, lang="hinglish"))
+    assert p.intent == "address_update"
+    assert (p.line1, p.landmark, p.pincode) == (None, None, None)  # never taken as the asked-for field
+
+
+def test_yes_with_an_address_change_at_the_address_read_back_is_a_yes():
+    p = parse("haan address change kar do", ctx(state="CONFIRMING", pending="address_update",
+                                                expecting="confirmation", lang="hinglish"))
+    assert p.intent == "affirm"
+
+
+@pytest.mark.parametrize("text", [
+    "deliver to the same address", "address is correct", "address sahi hai", "same address please",
+    "don't change the address", "address mat badlo", "address galat nahi hai", "address change nahi karna",
+    "is the new address saved?", "is my address correct?", "what address do you have?", "पता सही है",
+    "முகவரி சரி", "the address is fine", "my address is right", "address theek hai", "mujhe pata nahi",
+    "pata nahi change hua ya nahi", "address update ho gaya, thanks", "has my address been updated?",
+    "address change hua kya", "thanks, address updated", "I moved the date", "send me your location",
+])
+def test_not_an_address_change(text):
+    assert parse(text, ctx(state="GREETED")).intent != "address_update"
+
+
+@pytest.mark.parametrize("text, intent", [
+    ("wrong address, come tomorrow", "reattempt"),        # may blame the courier: the day wins
+    ("I moved my slot to evening", "reattempt"),
+    ("we shifted it to tomorrow", "reattempt"),
+    ("delivery kal pe shift kar do", "reattempt"),
+    ("same address, tomorrow morning", "reattempt"),
+    ("address change krdo, kal aana", "address_update"),  # an explicit change comes first
+    ("change the address and come tomorrow", "address_update"),
+])
+def test_address_change_against_a_date(text, intent):
+    assert parse(text, ctx(state="GREETED")).intent == intent
+
+
+def test_address_change_request_is_hinglish_in_a_hindi_conversation():
+    assert parse("address change krdo", ctx(state="GREETED", lang="hi")).language == "hinglish"
+
+
+# Held-out verification: phrasings outside the fix's own test set.
+@pytest.mark.parametrize("text", [
+    "dusre address pe bhej skte ho?", "क्या दूसरे पते पर भेज सकते हैं?", "வேறு முகவரிக்கு அனுப்ப முடியுமா?",
+    "naye pte pe bhejo", "address - need to update it pls", "address: please update",
+    "i refused because the address on the order is wrong", "it was not delivered so change my address",
+    "I did not get any update, I want to change my address", "location change krwani h",
+])
+def test_address_change_request_held_out_phrasings(text):
+    p = parse(text, ctx(state="GREETED", lang="hi"))
+    assert p.intent == "address_update"
+    assert (p.line1, p.landmark, p.pincode) == (None, None, None)
+
+
+@pytest.mark.parametrize("text", [
+    "naya address nahi chahiye", "नया पता नहीं चाहिए", "புது முகவரி வேண்டாம்", "I don't want the address changed",
+    "the address doesn't need to change, come tomorrow", "no need to update my address",
+])
+def test_refusing_a_new_address_is_not_a_change(text):
+    assert parse(text, ctx(state="GREETED")).intent != "address_update"
+
+
+@pytest.mark.parametrize("text", ["stop krdo msg", "msg bhejna band kro", "msg mt bhejo", "band kro",
+                                  "band kr do msg", "stop kro"])
+def test_opt_out_in_sms_spellings(text):
+    assert is_opt_out(text)
+    assert parse(text, ctx(state="GREETED", lang="hinglish")).intent == "opt_out"
+
+
+@pytest.mark.parametrize("text", ["stop krdo delivery", "kal mt aana", "krdo"])
+def test_sms_spellings_alone_are_not_an_opt_out(text):
+    assert not is_opt_out(text)
+
+
+# ---------------------------------------------------------------------------
+# A delivery day and an address in one message; address chatter, city shorthand, house numbers
+# ---------------------------------------------------------------------------
+
+def test_slot_and_street_in_one_hinglish_message():
+    p = parse("kal sham , 7th cross rd hoodi , blr ye address pe", ctx(state="GREETED"))
+    assert p.intent == "address_update"
+    assert (p.day_offset, p.slot) == (1, "evening")  # the day is kept for after the address
+    assert (p.line1, p.city) == ("7th cross rd hoodi", "Bengaluru")
+    assert p.language == "hinglish"
+
+
+@pytest.mark.parametrize("text, line1", [
+    ("kal sham 7th cross rd hoodi blr", "7th cross rd hoodi"),          # no commas: day words and city cut off
+    ("7th cross rd hoodi kal sham ko", "7th cross rd hoodi"),
+    ("is address par bhejo: Flat 9, Lake View, near SBI, 560048", "Flat 9, Lake View"),
+    ("iss pte pe bhej do - House 5, Shanti Nagar, near temple, 411001", "House 5, Shanti Nagar"),
+    ("deliver to this address: 12 MG Road, near Metro, 560001", "12 MG Road"),
+    ("Flat 4, Rose Villa, Baner, deliver here, near City Mall, 411045", "Flat 4, Rose Villa, Baner"),
+    ("इस पते पर भेजें: मकान नंबर 45, शिवाजी नगर, 411001", "मकान नंबर 45, शिवाजी नगर"),
+    ("இந்த முகவரிக்கு அனுப்புங்கள்: 15, காந்தி தெரு, 600017", "15, காந்தி தெரு"),
+])
+def test_address_chatter_is_not_part_of_line1(text, line1):
+    assert parse(text, ctx(state="GREETED")).line1 == line1
+
+
+@pytest.mark.parametrize("text, line1, city", [
+    ("Flat 2, Hill Road, Bandra, bombay, 400050", "Flat 2, Hill Road, Bandra", "Mumbai"),
+    ("House 3, Lajpat Nagar, dilli, near metro, 110024", "House 3, Lajpat Nagar", "Delhi"),
+    ("Plot 9, Jubilee Hills, hyd, near Peddamma temple, 500033", "Plot 9, Jubilee Hills", "Hyderabad"),
+    ("12, Anna Nagar, madras, near tower park, 600040", "12, Anna Nagar", "Chennai"),
+    ("Flat 1, DLF Phase 2, ggn, near cyber hub, 122002", "Flat 1, DLF Phase 2", "Gurugram"),
+    ("14, Park Street, cal, near Oxford, 700016", "14, Park Street", "Kolkata"),
+    ("22, 4th main, Indiranagar, bglr, Karnataka, 560038", "22, 4th main, Indiranagar", "Bengaluru"),
+    ("Flat 7, Koregaon Park, Pune, near Osho garden, 411001", "Flat 7, Koregaon Park", "Pune"),
+])
+def test_city_shorthand_is_the_city_not_line1(text, line1, city):
+    p = parse(text, ctx(state="GREETED"))
+    assert (p.line1, p.city) == (line1, city)
+
+
+@pytest.mark.parametrize("name, canonical", [
+    ("blr", "Bengaluru"), ("Bangalore", "Bengaluru"), ("BENGALURU", "Bengaluru"), ("bombay", "Mumbai"),
+    ("dilli", "Delhi"), ("New Delhi", "Delhi"), ("madras", "Chennai"), ("gurgaon", "Gurugram"),
+    ("Calcutta", "Kolkata"), ("noida", "Noida"), ("Hubli", "Hubli"),
+])
+def test_canonical_city(name, canonical):
+    assert canonical_city(name) == canonical
+
+
+@pytest.mark.parametrize("line, unit", [
+    ("house no 42, 7th cross rd hoodi", "house no 42"), ("Flat 12, Rose Apartments", "Flat 12"),
+    ("B-404 Lodha Palava", "B-404"), ("12/4 Nehru Street", "12/4"), ("No 15, Gandhi Street", "No 15"),
+    ("Plot 22 Sector 15", "Plot 22"), ("2nd floor, 23 MG Road", "23"), ("#42", "#42"),
+    ("मकान नंबर 45, शिवाजी नगर", "मकान नंबर 45"),
+    ("7th cross rd hoodi", None), ("Sector 15, Noida", None), ("Lane 3, Aundh", None),
+    ("4th main, 2nd cross, Indiranagar", None), ("Road No 12, Banjara Hills", None), ("Green Park", None),
+])
+def test_house_number_is_not_a_street_ordinal(line, unit):
+    span = house_number_span(line)
+    assert (line[span[0]:span[1]] if span else None) == unit
+    assert has_house_number(line) is (unit is not None)
+
+
+@pytest.mark.parametrize("text, expected", [
+    ("house no 42", True), ("42", True), ("Flat 9", True), ("B-404", True), ("it is flat 9", True),
+    ("Flat 9, Lake View Apartments", False), ("7th cross rd", False), ("house no 42, near metro", False),
+])
+def test_unit_only(text, expected):
+    assert is_unit_only(text) is expected
+
+
+def test_a_house_number_alone_answers_the_house_number_question():
+    p = parse("house no 42, near Hoodi metro, 560048", ctx(pending="address_update", expecting="line1"))
+    assert (p.line1, p.landmark, p.pincode) == ("house no 42", "Hoodi metro", "560048")
+    assert parse("42", ctx(pending="address_update", expecting="line1")).line1 == "42"
+
+
+def test_a_street_ordinal_next_to_a_hindi_street_word_is_not_a_date():
+    p = parse("कल शाम, 7th क्रॉस रोड हूडी, बेंगलुरु इस पते पर भेजो", ctx(state="GREETED"))
+    assert (p.day_offset, p.slot, p.line1, p.city) == (1, "evening", "7th क्रॉस रोड हूडी", "Bengaluru")
+
+
+def test_a_correction_at_the_address_read_back_drops_the_no():
+    p = parse("no, it is Flat 9, Lake View Apartments",
+              ctx(state="CONFIRMING", pending="address_update", expecting="confirmation"))
+    assert (p.intent, p.line1) == ("address_update", "Flat 9, Lake View Apartments")
+
+
+@pytest.mark.parametrize("text", ["haan, aur kal shaam bhej dena", "yes, and deliver tomorrow evening",
+                                  "हाँ, और कल शाम भेज देना"])
+def test_yes_plus_a_day_at_the_address_read_back_is_affirmed(text):
+    p = parse(text, ctx(state="CONFIRMING", pending="address_update", expecting="confirmation"))
+    assert (p.intent, p.affirmed, p.day_offset, p.slot) == ("reattempt", True, 1, "evening")
+
+
+# ---------------------------------------------------------------------------
+# Leftover gaps: keeping the address, office address, "don't change the date", Tanglish weekdays
+# ---------------------------------------------------------------------------
+
+@pytest.mark.parametrize("text", [
+    "I don't want to change the address", "naya address nahi chahiye", "address mat badlo",
+    "मुझे नया पता नहीं चाहिए", "முகவரி மாற்ற வேண்டாம்", "don't change my address",
+])
+def test_keeping_the_address_is_not_a_return(text):
+    for state, pending in (("GREETED", None), ("COLLECTING", "address_update"), ("CONFIRMING", "reattempt")):
+        p = parse(text, ctx(state=state, pending=pending))
+        assert p.intent not in ("refuse_rto", "address_update"), (state, p)
+        assert p.keep_address
+
+
+@pytest.mark.parametrize("text", [
+    "Don't change the date, change the address", "date mat badlo, address badlo",
+    "send to my office address instead", "deliver it to my office", "office wale address pe bhejo",
+])
+def test_an_address_change_next_to_a_kept_date(text):
+    p = parse(text, ctx(state="GREETED"))
+    assert p.intent == "address_update" and not p.keep_address
+
+
+@pytest.mark.parametrize("text, weekday", [
+    ("sevvai maalai", 1), ("sevvaai kaalai", 1), ("sevvaikku vaanga", 1), ("budhan", 2), ("viyazhan maalai", 3),
+    ("velli kizhamai kaalaila", 4), ("sani evening", 5), ("thingal kaalai", 0), ("nyayiru", 6),
+])
+def test_tanglish_weekdays(text, weekday):
+    assert parse(text, ctx(state="GREETED", lang="ta")).weekday == weekday
+
+
+@pytest.mark.parametrize("text", ["sanitizer", "Vellore", "sanitary pads"])
+def test_words_that_start_like_tanglish_weekdays(text):
+    assert parse(text, ctx(state="GREETED")).weekday is None
+
+
+# ---------------------------------------------------------------------------
+# Verifier follow-ups: change-request clauses, a city in the lead-in, initials in a street name
+# ---------------------------------------------------------------------------
+
+@pytest.mark.parametrize("text, line1", [
+    ("address badalna h, flat 701", "flat 701"),
+    ("address badal do, flat 701", "flat 701"),
+    ("pta bdlna h, flat 9, lake view", "flat 9, lake view"),
+    ("naya address chahiye, flat 3, MG road", "flat 3, MG road"),
+    ("पता बदलना है, मकान 5, गांधी रोड", "मकान 5, गांधी रोड"),
+    ("முகவரி மாற்றணும், வீடு 5, காந்தி தெரு", "வீடு 5, காந்தி தெரு"),
+    ("address maathanum, flat 5, gandhi street", "flat 5, gandhi street"),
+    ("flat 701, sobha, address change krdo", "flat 701, sobha"),
+])
+def test_a_change_request_clause_is_not_part_of_line1(text, line1):
+    p = parse(text, ctx(state="GREETED"))
+    assert (p.intent, p.line1) == ("address_update", line1)
+
+
+def test_sms_spelling_of_change_the_address():
+    assert parse("pta bdlna h", ctx(state="GREETED")).intent == "address_update"
+    assert parse("pta nahi", ctx(state="GREETED")).intent != "address_update"
+
+
+@pytest.mark.parametrize("text, city, line1", [
+    ("mangalwar dopahar ko bhejna, mumbai ka address: flat 12, Sea Breeze, Juhu Tara road, juhu beach ke paas, 400049",
+     "Mumbai", "flat 12, Sea Breeze, Juhu Tara road"),
+    ("मंगलवार शाम, दिल्ली में भेजो: मकान 77, लाजपत नगर, सेंट्रल मार्केट के पास, 110024", "Delhi", "मकान 77, लाजपत नगर"),
+    ("செவ்வாய் மதியம், hyd முகவரி: flat 9, Cyber Towers road, Madhapur, near Inorbit mall, 500081", "Hyderabad",
+     "flat 9, Cyber Towers road, Madhapur"),
+    ("my mum's address: flat 3, Lake Road, 560001", None, "flat 3, Lake Road"),
+])
+def test_a_city_named_before_the_address(text, city, line1):
+    p = parse(text, ctx(state="GREETED"))
+    assert (p.city, p.line1) == (city, line1)
+
+
+@pytest.mark.parametrize("text, line1", [
+    ("15, J.P. Nagar 2nd phase, near temple, 560078", "15, J.P. Nagar 2nd phase"),
+    ("வீடு 15, 2வது தெரு, ஜே.பி. நகர், கோவில் அருகில், 560078", "வீடு 15, 2வது தெரு, ஜே.பி. நகர்"),
+    ("मकान 5, जे.पी. नगर, 560078", "मकान 5, जे.पी. नगर"),
+])
+def test_initials_in_a_street_name_do_not_split_it(text, line1):
+    assert parse(text, ctx(state="GREETED")).line1 == line1
+
+
+def test_city_for_pincode_prefixes():
+    from app.agent.pincodes import city_for_pincode
+    assert city_for_pincode("560038") == "Bengaluru"
+    assert city_for_pincode("411021") == "Pune"
+    assert city_for_pincode("110016") == "Delhi"
+    assert city_for_pincode("400013") == "Mumbai"
+    assert city_for_pincode("999999") is None and city_for_pincode("56003") is None and city_for_pincode(None) is None

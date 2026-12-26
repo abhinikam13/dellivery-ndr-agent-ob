@@ -33,7 +33,7 @@ from app.agent import dates, engine
 from app.agent.templates import render
 from app.brands import get_brand_config
 from app.config import settings
-from app.voice import MAX_MENU_ATTEMPTS, hangup_twiml, menu_day, menu_twiml, voice_language
+from app.voice import MAX_MENU_ATTEMPTS, call_language, hangup_twiml, menu_day, menu_twiml, voice_language
 
 router = APIRouter(tags=["voice"])
 
@@ -114,9 +114,8 @@ async def _write(conv: dict, lang: str, action: str, payload: dict, outcome: str
     return _xml(hangup_twiml(confirmation, lang))
 
 
-@router.post("/api/voice/gather/{conversation_id}")
-async def gather(conversation_id: str, request: Request, attempt: int = 1) -> Response:
-    """Act on the caller's menu choice and answer with TwiML."""
+async def _verified_params(request: Request) -> list[tuple[str, str]]:
+    """The form fields of a Twilio callback, after checking it really comes from Twilio."""
     if not settings.voice_enabled:
         raise HTTPException(status_code=404, detail="voice is disabled")
     params = parse_qsl((await request.body()).decode(), keep_blank_values=True)
@@ -125,7 +124,32 @@ async def gather(conversation_id: str, request: Request, attempt: int = 1) -> Re
     token = settings.twilio_auth_token
     if not token or not hmac.compare_digest(twilio_signature(url, params, token), supplied):
         raise HTTPException(status_code=403, detail="invalid Twilio signature")
+    return params
 
+
+@router.post("/api/voice/menu/{conversation_id}")
+async def menu(conversation_id: str, request: Request) -> Response:
+    """The menu TwiML Twilio fetches when the call connects (the call names this URL)."""
+    await _verified_params(request)
+    conv = db.get_conversation(conversation_id)
+    if conv is None:
+        raise HTTPException(status_code=404, detail="conversation not found")
+    ndr = db.get_ndr(conv["ndr_id"]) if conv.get("ndr_id") else None
+    lang = call_language(conv, ndr)
+    if engine.is_suppressed(conv) or (conv["status"] == "closed" and conv.get("outcome") == "superseded"):
+        return _xml(hangup_twiml(None, lang))  # opted out or replaced since the call was placed: say nothing
+    if conv["status"] == "resolved":
+        return _xml(hangup_twiml(render("already_done", lang, tone="formal"), lang))
+    day = _menu_day_for(conv)
+    if day is None:
+        return _hand_to_ops(conv, lang, "no_valid_date")
+    return _xml(menu_twiml(conv["id"], lang, conv.get("brand") or (ndr or {}).get("brand"), day))
+
+
+@router.post("/api/voice/gather/{conversation_id}")
+async def gather(conversation_id: str, request: Request, attempt: int = 1) -> Response:
+    """Act on the caller's menu choice and answer with TwiML."""
+    params = await _verified_params(request)
     if db.get_conversation(conversation_id) is None:
         raise HTTPException(status_code=404, detail="conversation not found")
     async with engine.conversation_lock(conversation_id):  # one writer per conversation: chat or call
