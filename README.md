@@ -18,8 +18,9 @@ can take over any conversation.
 | Sample-conversation outcome accuracy (300 conversations, 4 languages) | **100%** (300/300), reply language correct in 100% |
 | Same run under chaos (injected 500s, lost write responses, 429s) | **100%**, **0 double bookings** |
 | ₹ cost per rescued shipment (rules-first parsing, channel cost included) | **₹0.54–0.57** depending on the calendar (finance threshold: ₹10) |
-| Automated tests | 858 passing, no network needed |
-| Live smoke test against the real TMS sandbox | 6/6 scenarios pass |
+| Automated tests | 1,445 passing, no network needed |
+| Live smoke test against the real TMS sandbox | 6/6 scenarios pass, locally and on the Render deployment |
+| Outbound voice call (Twilio, from the deployed console) | Verified end to end: menu, key press, re-attempt written to the TMS |
 <!-- RESULTS:END -->
 
 ---
