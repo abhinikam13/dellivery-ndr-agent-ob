@@ -569,3 +569,46 @@ def test_ops_call_endpoint_explains_a_twilio_rejection(voice_app, add_ndr, monke
     monkeypatch.setattr(voice, "twilio_transport", httpx.MockTransport(lambda r: httpx.Response(500, text="oops")))
     body = voice_app.post(f"/api/ops/conversations/{cid}/call", json={"agent": "fatima"}).json()
     assert body["message"] == "Twilio rejected the call (HTTP 500)"
+
+
+# A realistic Twilio callback body: many fields, mixed case, phone numbers with "+".
+_REAL_FORM = {
+    "AccountSid": "ACtest123", "ApiVersion": "2010-04-01", "CallSid": "CA42", "CallStatus": "in-progress",
+    "Called": "+919999900000", "CalledCountry": "IN", "Caller": "+15005550006", "CallerCity": "AUSTIN",
+    "Direction": "outbound-api", "From": "+15005550006", "To": "+919999900000", "ToCountry": "IN",
+}
+
+
+def test_callback_signed_with_the_default_port_is_accepted(voice_app, add_ndr):
+    """Twilio may sign https://host:443/path for a URL named without a port; its own validators accept both."""
+    cid = _eval_conversation(voice_app, add_ndr())
+    path = f"/api/voice/menu/{cid}"
+    for signed_url in (BASE_URL + path, "https://ndr.example.com:443" + path):
+        sig = voice_api.twilio_signature(signed_url, list(_REAL_FORM.items()), "twilio-secret")
+        resp = voice_app.post(path, data=_REAL_FORM, headers={"X-Twilio-Signature": sig})
+        assert resp.status_code == 200 and "<Gather" in resp.text, signed_url
+
+
+def test_rejected_callback_is_logged_without_values_or_token(voice_app, add_ndr, caplog):
+    cid = _eval_conversation(voice_app, add_ndr())
+    path = f"/api/voice/menu/{cid}"
+    wrong_token = voice_api.twilio_signature(BASE_URL + path, list(_REAL_FORM.items()), "another-token")
+    with caplog.at_level("WARNING", logger="app.api.voice"):
+        resp = voice_app.post(path, data=_REAL_FORM, headers={"X-Twilio-Signature": wrong_token})
+    assert resp.status_code == 403
+    [record] = [r for r in caplog.records if "rejected voice callback" in r.getMessage()]
+    text = record.getMessage()
+    assert "'Called'" in text and "different auth token" in text
+    assert "+919999900000" not in text and "twilio-secret" not in text and "AUSTIN" not in text
+    # Unsigned requests are refused too (and an empty signature never matches).
+    assert voice_app.post(path, data=_REAL_FORM).status_code == 403
+
+
+def test_signature_candidates_cover_port_and_request_host(voice_env):
+    from starlette.requests import Request as StarletteRequest
+
+    scope = {"type": "http", "method": "POST", "path": "/api/voice/menu/c1", "query_string": b"",
+             "headers": [(b"host", b"real.onrender.com")], "scheme": "http", "server": ("10.0.0.1", 10000)}
+    urls = voice_api._signed_url_candidates(StarletteRequest(scope))
+    assert urls == ["https://ndr.example.com/api/voice/menu/c1", "https://ndr.example.com:443/api/voice/menu/c1",
+                    "https://real.onrender.com/api/voice/menu/c1", "https://real.onrender.com:443/api/voice/menu/c1"]

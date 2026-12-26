@@ -22,9 +22,10 @@ from __future__ import annotations
 import base64
 import hashlib
 import hmac
+import logging
 import re
 from datetime import date
-from urllib.parse import parse_qsl
+from urllib.parse import parse_qsl, urlsplit, urlunsplit
 
 from fastapi import APIRouter, HTTPException, Request, Response
 
@@ -36,6 +37,7 @@ from app.config import settings
 from app.voice import MAX_MENU_ATTEMPTS, call_language, hangup_twiml, menu_day, menu_twiml, voice_language
 
 router = APIRouter(tags=["voice"])
+logger = logging.getLogger(__name__)
 
 _CHOICES = ("1", "2", "3", "9")
 _CHOICE_WORDS: dict[str, str] = {
@@ -114,15 +116,81 @@ async def _write(conv: dict, lang: str, action: str, payload: dict, outcome: str
     return _xml(hangup_twiml(confirmation, lang))
 
 
+def _with_and_without_port(url: str) -> list[str]:
+    """`url` as given, plus the same URL with its default port added (or removed).
+
+    Twilio sometimes signs the URL with the port (``https://host:443/path``) even
+    though the call named it without one; Twilio's own validators accept both.
+    """
+    parts = urlsplit(url)
+    default = {"https": 443, "http": 80}.get(parts.scheme)
+    host = parts.hostname or ""
+    if parts.port is None and default:
+        other = parts._replace(netloc=f"{parts.netloc}:{default}")
+    elif parts.port == default:
+        other = parts._replace(netloc=parts.netloc.rsplit(":", 1)[0])
+    else:
+        return [url]
+    return [url, urlunsplit(other)] if host else [url]
+
+
+def _signed_url_candidates(request: Request) -> list[str]:
+    """The public URLs Twilio may have signed for this request (all checked with the auth token).
+
+    The configured origin (`PUBLIC_BASE_URL`) comes first; the origin the request
+    itself was addressed to (the Host header behind Render's https proxy) covers a
+    base URL that differs from the real one only in spelling.
+    """
+    suffix = request.url.path + (f"?{request.url.query}" if request.url.query else "")
+    origins = [settings.public_base_url]
+    host = (request.headers.get("x-forwarded-host") or request.headers.get("host") or "").split(",")[0].strip()
+    if host:
+        origins.append(f"https://{host}")
+    urls: list[str] = []
+    for origin in origins:
+        for url in _with_and_without_port(origin.rstrip("/") + suffix):
+            if url not in urls:
+                urls.append(url)
+    return urls
+
+
+def _explain_mismatch(request: Request, params: list[tuple[str, str]], supplied: str, token: str) -> str:
+    """Which part of the signed data differs, for the log (names only, never values or the token)."""
+    suffix = request.url.path + (f"?{request.url.query}" if request.url.query else "")
+    probes = {
+        "http_scheme": (f"http://{request.headers.get('host', '')}{suffix}", params),
+        "as_received": (str(request.url), params),
+        "case_insensitive_sort": None,
+        "no_params": (f"{settings.public_base_url}{suffix}", []),
+    }
+    hits = []
+    for name, probe in probes.items():
+        if probe is None:
+            url = f"{settings.public_base_url}{suffix}"
+            payload = url + "".join(k + v for k, v in sorted(params, key=lambda kv: kv[0].lower()))
+            sig = base64.b64encode(hmac.new(token.encode(), payload.encode(), hashlib.sha1).digest()).decode()
+        else:
+            sig = twilio_signature(probe[0], probe[1], token)
+        if hmac.compare_digest(sig, supplied):
+            hits.append(name)
+    return (f"signature header present={bool(supplied)}, content-type={request.headers.get('content-type')!r}, "
+            f"fields={sorted(k for k, _ in params)}, forwarded-proto={request.headers.get('x-forwarded-proto')!r}, "
+            f"matches-if={hits or 'none (different auth token?)'}")
+
+
 async def _verified_params(request: Request) -> list[tuple[str, str]]:
     """The form fields of a Twilio callback, after checking it really comes from Twilio."""
     if not settings.voice_enabled:
         raise HTTPException(status_code=404, detail="voice is disabled")
     params = parse_qsl((await request.body()).decode(), keep_blank_values=True)
-    url = f"{settings.public_base_url}{request.url.path}" + (f"?{request.url.query}" if request.url.query else "")
     supplied = request.headers.get("X-Twilio-Signature", "")
     token = settings.twilio_auth_token
-    if not token or not hmac.compare_digest(twilio_signature(url, params, token), supplied):
+    if not token or not supplied or not any(
+            hmac.compare_digest(twilio_signature(url, params, token), supplied)
+            for url in _signed_url_candidates(request)):
+        if token:
+            logger.warning("rejected voice callback %s: %s", request.url.path, _explain_mismatch(
+                request, params, supplied, token))
         raise HTTPException(status_code=403, detail="invalid Twilio signature")
     return params
 
